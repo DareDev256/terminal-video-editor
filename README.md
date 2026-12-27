@@ -6,7 +6,7 @@ Your agent cuts the video in your terminal while you watch. You stop it, leave a
 
 *A real session in Ghostty, sped up. The footage is [Sintel](https://durian.blender.org), © Blender Foundation, [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/).*
 
-macOS only. Free, MIT.
+macOS only, built and tested on Apple silicon. Intel Macs are untested. Free, MIT.
 
 ## Install
 
