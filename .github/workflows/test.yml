@@ -13,12 +13,12 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - run: brew install ffmpeg
       - run: cargo test --release --locked
       - run: cargo install --locked --path . --root out
       - run: out/bin/tcpro --help | head -1
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: tcpro-macos-arm64
           path: out/bin/tcpro

@@ -298,7 +298,8 @@ fn layered() -> Fix {
         ("ramp", "color=c=black:s=180x320:r=24:d=3,format=yuv420p,geq=lum='40+N*12':cb=128:cr=128", 180, 320),
     ] {
         let p = media.join(format!("{id}.mp4"));
-        ffmpeg(&["-f", "lavfi", "-i", src, "-c:v", "libx264", "-qp", "0", "-pix_fmt", "yuv420p"], &p);
+        // Not -qp 0: that is lossless H.264 (High 4:4:4), which a virtual Mac cannot decode.
+        ffmpeg(&["-f", "lavfi", "-i", src, "-c:v", "libx264", "-qp", "1", "-pix_fmt", "yuv420p"], &p);
         assets.push(Asset { id: id.into(), media_ref: p.to_string_lossy().into(), kind: "video".into(), duration_ticks: 3 * TICKS, width: w, height: h, has_audio: false, label: id.into() });
     }
     let main = |id: &str, asset: &str, n: i64, change: Option<(&str, i64)>| {

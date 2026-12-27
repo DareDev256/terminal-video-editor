@@ -308,6 +308,6 @@ mod tests {
         let old: Settings = serde_json::from_str(r#"{"send":0,"popups":true,"film":false,"keys":"fcp","keys_told":true}"#).unwrap();
         assert!(old.keys_told && !old.keys_told_put);
         assert_eq!(keys_notice(old.keys_told_put, keys::Layout::Fcp), Some(NEW_KEYS));
-        assert!(NEW_KEYS.contains("ctrl-q") && NEW_KEYS.contains("export is E"));
+        assert!(NEW_KEYS.contains("ctrl-q") && NEW_KEYS.contains("E export"));
     }
 }
