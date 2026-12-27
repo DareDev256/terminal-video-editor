@@ -1,0 +1,4 @@
+target/
+.demo/
+*.log
+__pycache__/

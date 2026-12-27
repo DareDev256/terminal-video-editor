@@ -1,0 +1,8 @@
+<template>
+  <div data-composition-id="outro" data-width="640" data-height="360"><h2 class='end'>The end</h2></div>
+  <script>
+    const t = gsap.timeline({ paused: true });
+    t.from(".end", { opacity: 0, duration: 0.4 }, 0.1);
+    window.__timelines["outro"] = t;
+  </script>
+</template>

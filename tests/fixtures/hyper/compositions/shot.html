@@ -1,0 +1,14 @@
+<template>
+  <div id="shot-root" data-composition-id="shot" data-width="640" data-height="360">
+    <p class="big">Two words</p><p id="typed">by code</p>
+    <video id="v" src="../assets/a.mp4" data-start="0" data-duration="4" muted></video>
+  </div>
+  <script>
+    const shot = gsap.timeline({ paused: true });
+    shot.from(".big", { y: 40, opacity: 0, duration: 0.5 }, 0.25);
+    shot.to(".big", { y: -40, duration: 0.5 });
+    ["#v", "#typed"].forEach((s, i) => { shot.from(s, { opacity: 0 }, 0.5 + i * 0.2); });
+    document.getElementById("typed").textContent = "by " + "script";
+    window.__timelines["shot"] = shot;
+  </script>
+</template>
