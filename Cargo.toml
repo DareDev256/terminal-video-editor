@@ -1,6 +1,6 @@
 [package]
 name = "tcpro"
-version = "0.14.0"
+version = "0.14.1"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/DareDev256/terminal-video-editor"
@@ -22,6 +22,8 @@ crossterm = "0.29"
 libc = "0.2"
 base64 = "0.22"
 fontdue = "0.9.5"
+# Packs the pictures that travel inside the terminal stream (ssh), in place of an ffmpeg process a picture.
+miniz_oxide = "0.8"
 # Reads the TypeScript and JavaScript of a Remotion or Hyperframes project, with exact byte positions.
 tree-sitter = "0.25"
 tree-sitter-typescript = "0.23"

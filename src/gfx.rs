@@ -453,20 +453,71 @@ fn unlink(name: &str) {
     }
 }
 
+/// The picture as a PNG, made here. It was one ffmpeg process a picture (62 ms each, measured 2026-12-31), which held
+/// playback over ssh to 14 pictures a second. Each row is stored as its difference from the row above (PNG filter 2)
+/// and packed at level 2: 4 to 6 ms for the preview, and 6 to 15 % larger than ffmpeg made it on three Sintel frames
+/// (level 1 was 25 to 45 % larger for the same time, level 3 twice as slow for 3 % less).
 fn png(img: &Image) -> Option<Vec<u8>> {
-    use std::process::{Command, Stdio};
-    let mut c = Command::new("ffmpeg")
-        .args(["-v", "error", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", &format!("{}x{}", img.w, img.h), "-i", "-", "-frames:v", "1", "-pix_fmt", "rgba", "-f", "image2pipe", "-vcodec", "png", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .ok()?;
-    let mut i = c.stdin.take()?;
-    let data = img.rgba.clone();
-    let t = std::thread::spawn(move || i.write_all(&data));
-    let o = c.wait_with_output().ok()?;
-    let _ = t.join();
-    o.status.success().then_some(o.stdout)
+    let (w, h) = (img.w as usize, img.h as usize);
+    if w == 0 || h == 0 || img.rgba.len() != w * h * 4 {
+        return None;
+    }
+    let row = w * 4;
+    let mut lines = Vec::with_capacity((row + 1) * h);
+    for y in 0..h {
+        let now = &img.rgba[y * row..(y + 1) * row];
+        if y == 0 {
+            lines.push(0);
+            lines.extend_from_slice(now);
+        } else {
+            lines.push(2);
+            let above = &img.rgba[(y - 1) * row..y * row];
+            lines.extend(now.iter().zip(above).map(|(a, b)| a.wrapping_sub(*b)));
+        }
+    }
+    let packed = miniz_oxide::deflate::compress_to_vec_zlib(&lines, 2);
+    let mut out = Vec::with_capacity(packed.len() + 57);
+    out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    let mut head = Vec::with_capacity(13);
+    head.extend_from_slice(&img.w.to_be_bytes());
+    head.extend_from_slice(&img.h.to_be_bytes());
+    // 8 bits a channel, colour type 6 (RGBA), deflate, the standard filters, not interlaced
+    head.extend_from_slice(&[8, 6, 0, 0, 0]);
+    chunk(&mut out, b"IHDR", &head);
+    chunk(&mut out, b"IDAT", &packed);
+    chunk(&mut out, b"IEND", &[]);
+    Some(out)
+}
+
+fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(kind);
+    out.extend_from_slice(data);
+    out.extend_from_slice(&crc32(&[kind, data]).to_be_bytes());
+}
+
+/// The checksum every PNG chunk ends with (CRC-32, as in zlib).
+fn crc32(parts: &[&[u8]]) -> u32 {
+    const TABLE: [u32; 256] = {
+        let mut t = [0u32; 256];
+        let mut n = 0;
+        while n < 256 {
+            let mut c = n as u32;
+            let mut k = 0;
+            while k < 8 {
+                c = if c & 1 == 1 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+                k += 1;
+            }
+            t[n] = c;
+            n += 1;
+        }
+        t
+    };
+    let mut c = !0u32;
+    for b in parts.iter().flat_map(|p| p.iter()) {
+        c = TABLE[((c ^ *b as u32) & 0xFF) as usize] ^ (c >> 8);
+    }
+    !c
 }
 
 #[cfg(test)]
@@ -492,5 +543,100 @@ mod tests {
         // Cut off before its terminator: not counted yet, and nothing after it is misread.
         assert_eq!(parse(b"\x1b_Gi=32;OK"), Answer::default());
         assert_eq!(parse(b"\x1b_Gi=32;OK\x1b"), Answer::default());
+    }
+
+    fn picture(w: u32, h: u32) -> Image {
+        // Not flat and not a pattern a packer flattens: every row and column differs, the last byte is transparency.
+        let rgba = (0..w * h * 4).map(|i| ((i * 7 + (i / (w * 4)) * 13 + (i % 5) * 31) % 251) as u8).collect();
+        Image { w, h, rgba }
+    }
+
+    /// What a PNG reader does with our file: check each chunk's checksum, unpack, undo the row filters.
+    fn read_png(png: &[u8]) -> (u32, u32, Vec<u8>) {
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        let (mut i, mut head, mut data, mut ended) = (8, vec![], vec![], false);
+        while i < png.len() {
+            let n = u32::from_be_bytes(png[i..i + 4].try_into().unwrap()) as usize;
+            let (kind, body) = (&png[i + 4..i + 8], &png[i + 8..i + 8 + n]);
+            assert_eq!(u32::from_be_bytes(png[i + 8 + n..i + 12 + n].try_into().unwrap()), crc32(&[kind, body]), "checksum of {}", String::from_utf8_lossy(kind));
+            match kind {
+                b"IHDR" => head = body.to_vec(),
+                b"IDAT" => data.extend_from_slice(body),
+                b"IEND" => ended = true,
+                k => panic!("a chunk no reader needs: {}", String::from_utf8_lossy(k)),
+            }
+            i += 12 + n;
+        }
+        assert!(ended && i == png.len(), "ends with IEND and nothing after it");
+        assert_eq!(&head[8..], [8, 6, 0, 0, 0], "8 bits, RGBA, not interlaced");
+        let (w, h) = (u32::from_be_bytes(head[..4].try_into().unwrap()), u32::from_be_bytes(head[4..8].try_into().unwrap()));
+        let lines = miniz_oxide::inflate::decompress_to_vec_zlib(&data).expect("the picture data unpacks");
+        let row = w as usize * 4;
+        assert_eq!(lines.len(), (row + 1) * h as usize);
+        let mut out: Vec<u8> = Vec::with_capacity(row * h as usize);
+        for (y, l) in lines.chunks(row + 1).enumerate() {
+            match l[0] {
+                0 => out.extend_from_slice(&l[1..]),
+                2 => {
+                    assert!(y > 0, "the first row has no row above it");
+                    let above = out[(y - 1) * row..y * row].to_vec();
+                    out.extend(l[1..].iter().zip(&above).map(|(d, a)| d.wrapping_add(*a)));
+                }
+                f => panic!("row filter {f}"),
+            }
+        }
+        (w, h, out)
+    }
+
+    #[test]
+    fn the_checksum_is_the_one_every_png_ends_with() {
+        // The four bytes after "IEND" are the same in every PNG file there is.
+        assert_eq!(crc32(&[b"IEND"]), 0xAE42_6082);
+        assert_eq!(crc32(&[b"IE", b"ND"]), 0xAE42_6082, "in pieces as in one");
+        assert_eq!(crc32(&[b"123456789"]), 0xCBF4_3926);
+    }
+
+    #[test]
+    fn a_picture_made_here_reads_back_dot_for_dot() {
+        for (w, h) in [(1, 1), (3, 2), (670, 284), (641, 1)] {
+            let img = picture(w, h);
+            let (rw, rh, back) = read_png(&png(&img).unwrap());
+            assert_eq!((rw, rh), (w, h));
+            assert!(back == img.rgba, "{w}x{h} came back changed");
+        }
+        assert!(png(&Image { w: 2, h: 2, rgba: vec![0; 15] }).is_none(), "a picture with a missing byte is not sent");
+        assert!(png(&Image { w: 0, h: 0, rgba: vec![] }).is_none());
+    }
+
+    #[test]
+    fn ffmpeg_reads_the_picture_made_here_the_same() {
+        use std::process::{Command, Stdio};
+        let img = picture(320, 136);
+        let mut c = Command::new("ffmpeg").args(["-v", "error", "-f", "png_pipe", "-i", "-", "-f", "rawvideo", "-pix_fmt", "rgba", "-"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("ffmpeg is required");
+        let mut i = c.stdin.take().unwrap();
+        let data = png(&img).unwrap();
+        let t = std::thread::spawn(move || i.write_all(&data));
+        let o = c.wait_with_output().unwrap();
+        t.join().unwrap().unwrap();
+        assert!(o.status.success() && o.stderr.is_empty(), "{}", String::from_utf8_lossy(&o.stderr));
+        assert!(o.stdout == img.rgba, "ffmpeg decoded {} bytes, not the picture", o.stdout.len());
+    }
+
+    #[test]
+    fn a_picture_in_the_stream_is_a_png_in_pieces_of_4096() {
+        let mut pics = Screen::new(true);
+        let mut out = Vec::new();
+        let img = picture(64, 48);
+        pics.transmit(&mut out, 7, &img).unwrap();
+        let s = String::from_utf8(out).unwrap();
+        assert!(s.starts_with("\x1b_Ga=t,f=100,i=7,q=2,m="), "{}", &s[..40]);
+        let mut b64 = String::new();
+        for (n, part) in s.split("\x1b\\").filter(|p| !p.is_empty()).enumerate() {
+            let (head, body) = part.split_once(';').unwrap();
+            assert!(body.len() <= 4096 && (n == 0 || head.starts_with("\x1b_Gm=")));
+            b64 += body;
+        }
+        let (w, h, back) = read_png(&STANDARD.decode(b64).unwrap());
+        assert!((w, h) == (64, 48) && back == img.rgba);
     }
 }

@@ -1,6 +1,6 @@
 # tcpro: terminal video editor for coding agents
 
-Your agent cuts the video in your terminal while you watch. You stop it, leave a note on the frame, and it fixes that first.
+Your agent cuts the video in your terminal while you watch. You stop it, leave a note on the frame, and it fixes that first. Don't like a move? One key takes it back. What you cut by hand, it cannot touch.
 
 ![Claude cutting a 15-second trailer in tcpro, inside Ghostty: clips land on the timeline one at a time, each with a tag that says why](docs/live.gif)
 
@@ -10,16 +10,25 @@ macOS only, built and tested on Apple silicon. Intel Macs are untested. Free, MI
 
 ## Install
 
-You need [Rust](https://rustup.rs), Xcode's command line tools (`xcode-select --install`), and ffmpeg:
+You need ffmpeg (`brew install ffmpeg`). Then either build it, which needs [Rust](https://rustup.rs) and Xcode's command line tools (`xcode-select --install`) and takes about a minute:
 
-    brew install ffmpeg
     cargo install --locked --git https://github.com/DareDev256/terminal-video-editor
+
+or take the ready-built program for Apple silicon (not signed by Apple; fetched this way it opens without a warning, and its checksum is beside it on the [release page](https://github.com/DareDev256/terminal-video-editor/releases/latest)):
+
+    curl -L https://github.com/DareDev256/terminal-video-editor/releases/latest/download/tcpro-macos-arm64.tar.gz | tar xz
+    mkdir -p ~/.local/bin && mv tcpro ~/.local/bin/    # or any folder on your PATH
 
 Use a terminal that shows pictures: **Ghostty**, **cmux** or **Rex**. In any other, tcpro still opens, as text only (see [Terminals](#terminals)).
 
 ## Watch an agent cut
 
     tcpro live ~/Movies/trip "30-second recap, start quiet, cut on the beat"
+
+No footage at hand? These are the fourteen shots and the music of the picture above (10 MB, Sintel, CC BY 3.0):
+
+    curl -LO https://github.com/DareDev256/terminal-video-editor/releases/latest/download/sintel-sample.zip && unzip sintel-sample.zip
+    tcpro live sintel-sample "15-second trailer, build from quiet to the dragon, cut on the beat"
 
 The source is a folder of footage, one video, or a tcpro project. tcpro makes a copy, opens the editor and starts [Claude Code](https://claude.com/claude-code) beside it, with tcpro's tools and no others. `claude` has to be installed and logged in, and it uses your own plan or key.
 
@@ -31,6 +40,8 @@ The source is a folder of footage, one video, or a tcpro project. tcpro makes a 
 | ctrl-e | ends the session; the cut stays yours |
 
 What you cut by hand is locked against the agent, unless you leave a note on it. The project itself refuses the edit; it does not rely on the agent behaving. The footage and the original project are only read.
+
+What it costs: in our own run on 2026-12-27 a 30-second cut of 26 clips took Claude 216 seconds and US$1.65 by its own count (Opus, low effort). The agent is shown stills of your footage, and those go to the model's provider.
 
 `TCPRO_LIVE_MODEL` and `TCPRO_LIVE_EFFORT` choose the model and how long it thinks (`opus`, `low`). `--no-agent` leaves the cutting to an agent of your own over MCP.
 
@@ -55,10 +66,19 @@ tcpro makes one project folder beside the footage and never writes into the foot
 
 ## Use it with your own agent
 
-    claude mcp add tcpro -- tcpro mcp
-    codex mcp add tcpro -- tcpro mcp
+`tcpro mcp` is a local MCP server. An agent that can start one can cut with it:
+
+| agent | add it with | checked |
+|---|---|---|
+| Claude Code | `claude mcp add tcpro -- tcpro mcp` | cuts the live sessions; 2026-12-27 |
+| Codex | `codex mcp add tcpro -- tcpro mcp` | the CLI (0.180.0) read a cut and ran the checks, 2026-12-31; the app not opened yet |
+| pi, Pi Roam | `pi mcp add tcpro -- tcpro mcp` | pi connected and listed all 19 tools, 2026-12-31; Roam not opened yet |
+| Claude Desktop | `"tcpro": {"command": "/full/path/to/tcpro", "args": ["mcp"]}` under `mcpServers` in its config file | not run in the app yet |
+| ChatGPT app | it takes servers at a web address only, and tcpro does not serve one yet | no |
 
 The agent proposes a cut, you compare it with yours (`v`) and take all of it, one shot, or nothing. A proposal never changes the cut on your screen until you take it. The agent gets your notes with their frames, and can look at both sides of every cut before it shows you.
+
+`tcpro live` starts Claude Code by itself. With `--no-agent` it opens the session and leaves the cutting to whichever of these you run.
 
 ## Films made of code
 
@@ -97,7 +117,7 @@ tcpro asks the terminal for the kitty graphics protocol when it starts.
 
 ## Not there yet
 
-Linux and Windows. Animated titles, fonts and colours for text. Plugins. Sound mixing beyond level and fades.
+Linux and Windows. A web address for the MCP server (the ChatGPT app needs one). A live session started by an agent other than Claude Code. Animated titles, fonts and colours for text. Plugins. Sound mixing beyond level and fades.
 
 ## Develop
 
