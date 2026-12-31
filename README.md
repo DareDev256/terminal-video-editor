@@ -2,9 +2,9 @@
 
 Your agent cuts the video in your terminal while you watch. You stop it, leave a note on the frame, and it fixes that first. Don't like a move? One key takes it back. What you cut by hand, it cannot touch.
 
-![Claude cutting a 15-second trailer in tcpro, inside Ghostty: clips land on the timeline one at a time, each with a tag that says why](docs/live.gif)
+![An agent cutting a 15-second trailer in tcpro: clips land on the timeline one at a time, each with its reason; space stops it, a note goes on the frame, and the agent fixes that first](docs/live.gif)
 
-*A real session in Ghostty, sped up. The footage is [Sintel](https://durian.blender.org), © Blender Foundation, [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/).*
+*A real session, sped up. The footage is [Sintel](https://durian.blender.org), © Blender Foundation, [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/).*
 
 macOS only, built and tested on Apple silicon. Intel Macs are untested. Free, MIT.
 
