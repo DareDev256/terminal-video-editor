@@ -20,7 +20,7 @@ With [Homebrew](https://brew.sh), on Apple silicon (this also installs ffmpeg):
 
 Without Homebrew you need ffmpeg yourself. Then either build it, which needs [Rust](https://rustup.rs) and Xcode's command line tools (`xcode-select --install`) and takes about a minute:
 
-    cargo install --locked --git https://github.com/DareDev256/terminal-video-editor
+    cargo install --locked tcpro
 
 or take the ready-built program for Apple silicon (not signed by Apple; fetched this way it opens without a warning, and its checksum is beside it on the [release page](https://github.com/DareDev256/terminal-video-editor/releases/latest)):
 
