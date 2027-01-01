@@ -14,7 +14,11 @@ macOS only, built and tested on Apple silicon. Intel Macs are untested. Free, MI
 
 ## Install
 
-You need ffmpeg (`brew install ffmpeg`). Then either build it, which needs [Rust](https://rustup.rs) and Xcode's command line tools (`xcode-select --install`) and takes about a minute:
+With [Homebrew](https://brew.sh), on Apple silicon (this also installs ffmpeg):
+
+    brew install daredev256/tap/tcpro
+
+Without Homebrew you need ffmpeg yourself. Then either build it, which needs [Rust](https://rustup.rs) and Xcode's command line tools (`xcode-select --install`) and takes about a minute:
 
     cargo install --locked --git https://github.com/DareDev256/terminal-video-editor
 
