@@ -4,7 +4,7 @@ A video editing agent you can watch: your agent cuts the video in your terminal,
 
 https://github.com/user-attachments/assets/045c68bd-55fd-44f0-9ae9-3f9eaf98c42d
 
-*The 60-second demo, with sound: one real session, from the typed command to the finished trailer playing in the editor. The same session as a silent loop:*
+*The 60-second demo, with sound: one real session, from the typed command to the finished trailer playing in the editor. Below, an earlier session as a silent loop:*
 
 ![An agent cutting a 15-second trailer in tcpro: clips land on the timeline one at a time, each with its reason; space stops it, a note goes on the frame, and the agent fixes that first](docs/live.gif)
 
