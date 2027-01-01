@@ -272,7 +272,13 @@ mod tests {
         let id = after("--session-id").to_string();
         end(&mut start_as(&p, line, claude).unwrap()).unwrap();
         assert!(read("args").contains(&format!("--resume\n{id}")));
-        assert!(begun(&p) && free(&p));
+        assert!(begun(&p), "the project was not marked as begun");
+        // Another test starting a program at the same moment can hold a copy of the lock for an instant.
+        let from = Instant::now();
+        while !free(&p) && from.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(free(&p), "the agent's lock was still held 3 s after it ended");
     }
 
     #[test]
