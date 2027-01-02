@@ -77,7 +77,7 @@ pub(crate) fn content(c: &Clip) -> String {
 }
 
 /// Where something starts, told from the main clip it stands over: ripples carry both along.
-fn stand(t: &Timeline, at: i64) -> (String, i64) {
+pub(crate) fn stand(t: &Timeline, at: i64) -> (String, i64) {
     match t.video().and_then(|v| v.clips.iter().find(|c| at >= c.at_ticks && at < c.end())) {
         Some(c) => (c.id.clone(), at - c.at_ticks),
         None => (String::new(), at),
@@ -116,12 +116,12 @@ fn touched(old: &Timeline, new: &Timeline, k: &Track, c: &Clip, shuffled: &BTree
     }
 }
 
-fn shuffled(old: &Timeline, new: &Timeline) -> BTreeSet<String> {
+pub(crate) fn shuffled(old: &Timeline, new: &Timeline) -> BTreeSet<String> {
     old.tracks.iter().filter_map(|k| Some(moved(k, new.tracks.iter().find(|n| n.id == k.id)?))).flatten().collect()
 }
 
 /// Slid between its neighbours: what comes after it gives way, where a ripple would carry it along whole.
-fn slid(new: &Timeline, k: &Track, i: usize) -> bool {
+pub(crate) fn slid(new: &Timeline, k: &Track, i: usize) -> bool {
     let start = |id: &str| new.tracks.iter().flat_map(|k| &k.clips).find(|c| c.id == id).map(|c| (c.at_ticks, c.source_in_ticks));
     let (c, Some(n)) = (&k.clips[i], k.clips.get(i + 1)) else { return false };
     start(&c.id).is_some_and(|(at, _)| at != c.at_ticks) && start(&n.id).is_some_and(|(_, src)| src != n.source_in_ticks)
@@ -144,7 +144,7 @@ pub fn mark(old: &Timeline, new: &mut Timeline) {
     }
 }
 
-fn word_touched(old: &Timeline, new: &Timeline, w: &crate::model::Text) -> Option<&'static str> {
+pub(crate) fn word_touched(old: &Timeline, new: &Timeline, w: &crate::model::Text) -> Option<&'static str> {
     let Some(n) = new.texts.iter().find(|n| n.id == w.id) else { return Some("it would be gone") };
     let same = |w: &crate::model::Text| serde_json::to_string(&crate::model::Text { at_ticks: 0, hand: false, ..w.clone() }).unwrap_or_default();
     if same(w) != same(n) {

@@ -44,8 +44,11 @@ The source is a folder of footage, one video, or a tcpro project. tcpro makes a 
 |---|---|
 | space | stops both: the picture freezes, and the agent stops after the clip it is on. Again: both go on. Any edit or click by you stops them too |
 | n | a note on the frame you see. The agent settles it first, on that clip, then carries it to the others it holds for |
+| X | rejects any one move, not only the last. On the clip under the playhead, the first press shows what the agent did there: its reason, old and new in point and length. The second throws out that move only. Every later one stays, and the agent is told not to make it again. esc keeps it |
 | U | takes back the agent's last move, one press a move |
 | ctrl-e | ends the session; the cut stays yours |
+
+A move is rejected whole. If it also changed the clip next door, that goes back too, and the first press says so. What is connected to a clip that goes (a cutaway, a text, a marker over it) goes with it. Where a later move was built on another clip this one touched, tcpro names that clip and does nothing. If the agent tries the same shot in the same place again, the project refuses it, unless a note of yours asks for it. A move that only took a clip out leaves no clip to point at: `U` takes it back while it is the last one.
 
 What you cut by hand is locked against the agent, unless you leave a note on it. The project itself refuses the edit; it does not rely on the agent behaving. The footage and the original project are only read.
 
@@ -131,7 +134,7 @@ tcpro asks the terminal for the kitty graphics protocol when it starts.
 
 ## Not there yet
 
-Linux and Windows. A web address for the MCP server (the ChatGPT app needs one). A live session started by Gemini or any other agent (today: Claude Code, Codex, pi). Rejecting any one of the agent's moves, not only the last. Animated titles, fonts and colours for text. Plugins. Sound mixing beyond level and fades.
+Linux and Windows. A web address for the MCP server (the ChatGPT app needs one). A live session started by Gemini or any other agent (today: Claude Code, Codex, pi). Animated titles, fonts and colours for text. Plugins. Sound mixing beyond level and fades.
 
 ## Develop
 

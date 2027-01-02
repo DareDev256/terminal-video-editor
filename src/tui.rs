@@ -587,6 +587,7 @@ impl App {
         // Redo replays one change only: a later one would not be what was undone last.
         let old = list.iter().rev().take(if redo { 1 } else { usize::MAX }).find_map(|(r, what)| Some((p.load(r).ok()?, what.clone())));
         let Some((old, what)) = old else { return self.say(if redo { "Nothing to redo" } else { "Nothing to undo" }) };
+        let what = crate::reject::plain(&what);
         self.edit = None;
         // The picked clip is known by its place, and that may be another clip now.
         self.picked = None;
@@ -2104,6 +2105,7 @@ impl App {
         self.pics.keep_only(&mut self.out, &live)?;
         write!(self.out, "\x1b[?2026l")?;
         self.out.flush()?;
+        self.air_drawn();
         Ok(())
     }
 
@@ -2198,7 +2200,7 @@ impl App {
             rows.insert(0, ("FCP keys", "Final Cut's own. Settings (,) 4 brings back the 0.8 keys. j k l play back, stop, forward (again for 2x, 4x, 8x); i o mark the range, x marks the clip, / plays it, ctrl-l loops, delete takes it out, esc clears it; shift-left and shift-right move 10 frames (10 frames of the item when one is in front); ctrl-p goes to a time; Z fits the cut; A audio lane; L library; w e d q put the chosen library item (its marked range, or all of it) into the cut: insert at the playhead, add to the end, overwrite at the playhead, connect on top; enter or I clip settings; X cancels the countdown; esc never opens the gallery (g does)"));
         }
         if self.air.on() {
-            rows.insert(0, ("LIVE", "space stops the agent and the picture, space again: both go on; n a note on this frame, settled first when you play (dictated words make one by themselves); U takes back its last move; what you cut by hand carries ☺ and is locked against it; ctrl-e ends the session, the cut stays"));
+            rows.insert(0, ("LIVE", "space stops the agent and the picture, space again: both go on; n a note on this frame, settled first when you play (dictated words make one by themselves); X shows its move on the clip under the playhead (c picks another lane), X again throws out that one move and keeps every later one, and what is connected to a clip that goes, goes with it; U takes back its last move; what you cut by hand carries ☺ and is locked against it; ctrl-e ends the session, the cut stays"));
         }
         if let Some((name, rows)) = self.help_rows() {
             c.text(2, 1, c.w, &format!("tcpro · {name} keys"), S::Bold);

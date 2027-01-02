@@ -58,7 +58,7 @@ impl App {
             crate::session::FIXED => format!("{}", e.detail),
             "edit" if e.why.is_some() => format!("{} · {}", e.why.as_deref().unwrap_or(""), name(&e.detail)),
             "created" => format!("started {}", e.detail),
-            "edit" | "board" | "library" => name(&e.detail),
+            "edit" | "board" | "library" => name(&crate::reject::plain(&e.detail)),
             "lost" => e.detail.clone(),
             "approved" => format!("approved {}", e.revision),
             "accepted" => "took the agent's cut".into(),

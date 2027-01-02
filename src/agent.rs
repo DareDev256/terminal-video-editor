@@ -28,6 +28,7 @@ The person comes first
 - notes_first: settle each note before anything else, on the clip it is pinned to, with note set to its id. They are watching that spot, so be quick: from what you have already seen, make the fix with your next call, or after one look at the shot. Do what it says, clearly enough to be seen. Then carry it on: go through the other clips it holds for, already cut or still to come, and make those moves with the same note id, so they see it carried.
 - cut_by_hand: never change those clips. Work round them.
 - A move they took back is not made again.
+- A move they rejected, which can be any one you made, is out and stays out: not that part of that shot in that place again, and not that trim. The rest of your cut stands. If the brief now lacks length or a picture there, use another shot, or another part of it.
 - Do not explain in text between calls. They watch the timeline, not you.";
 
 /// Which program cuts. Each is started so that tcpro's tools are all it can use.

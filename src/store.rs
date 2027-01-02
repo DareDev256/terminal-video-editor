@@ -70,6 +70,16 @@ pub struct Project {
 
 pub struct Lock(#[allow(dead_code)] File);
 
+/// A change that still stands.
+pub(crate) struct Step {
+    /// the version before it
+    pub was: String,
+    /// who put it there last: after undo and redo, whoever pressed redo
+    pub by: String,
+    /// the event that made it
+    pub first: Event,
+}
+
 impl Event {
     /// Whether an event of this kind made a new version of the cut; the rest only mention one.
     pub fn moves_the_cut(kind: &str) -> bool {
@@ -78,7 +88,7 @@ impl Event {
 }
 
 /// Transitions an edit took along because they no longer fit, in words: nothing goes without being said.
-fn lost_transitions(was: &Timeline, now: &Timeline) -> String {
+pub(crate) fn lost_transitions(was: &Timeline, now: &Timeline) -> String {
     let (Some(a), Some(b)) = (was.video(), now.video()) else { return String::new() };
     let gone: Vec<String> = a.clips.iter().filter_map(|c| {
         let x = c.transition.as_ref()?;
@@ -208,14 +218,14 @@ impl Project {
         }
         let mut t = head.clone();
         let mut detail = change(&mut t)?;
-        if kind == "edit" && !["hard cut", "undid", "redid"].iter().any(|w| detail.starts_with(w)) {
+        if kind == "edit" && !["hard cut", "undid", "redid", crate::reject::SIGN].iter().any(|w| detail.starts_with(w)) {
             // First, so a narrow line that has no room for it all still says what went.
             detail = lost_transitions(&head, &t) + &detail;
         }
         if session.is_some() {
             match actor {
                 "agent" => crate::session::guard(&head, &t, live)?,
-                _ if kind == "edit" && !["undid", "redid"].iter().any(|w| detail.starts_with(w)) => crate::session::mark(&head, &mut t),
+                _ if kind == "edit" && !["undid", "redid", crate::reject::SIGN].iter().any(|w| detail.starts_with(w)) => crate::session::mark(&head, &mut t),
                 _ => {}
             }
         }
@@ -286,8 +296,13 @@ impl Project {
     /// The same, and for undo also what kind of change it was and who made it.
     #[allow(clippy::type_complexity)]
     pub fn steps_by(&self) -> (Vec<(String, String, String, String)>, Vec<(String, String)>) {
-        let (mut undo, mut redo, mut cur): (Vec<(String, String, String, String)>, Vec<(String, String)>, String) = (vec![], vec![], String::new());
-        for e in self.events() {
+        let (undo, redo) = self.steps_in_force(&self.events());
+        (undo.into_iter().map(|s| (s.was, s.first.detail, s.first.kind, s.by)).collect(), redo.into_iter().map(|s| (s.0, s.1.detail)).collect())
+    }
+    /// The changes that still stand, oldest first, each with the event that made it first, and those undone.
+    pub(crate) fn steps_in_force(&self, events: &[Event]) -> (Vec<Step>, Vec<(String, Event)>) {
+        let (mut undo, mut redo, mut cur): (Vec<Step>, Vec<(String, Event)>, String) = (vec![], vec![], String::new());
+        for e in events.iter().cloned() {
             match e.kind.as_str() {
                 "created" => cur = e.revision,
                 k if !Event::moves_the_cut(k) => {}
@@ -295,16 +310,16 @@ impl Project {
                 // The agent marking a note as dealt with is no change of the cut to take back.
                 crate::session::FIXED => cur = e.revision,
                 _ => {
-                    let was = std::mem::replace(&mut cur, e.revision);
-                    let back = e.detail.strip_prefix("undid back to ").and_then(|r| undo.iter().rposition(|u| u.0 == r));
+                    let was = std::mem::replace(&mut cur, e.revision.clone());
+                    let back = e.detail.strip_prefix("undid back to ").and_then(|r| undo.iter().rposition(|u| u.was == r));
                     if let Some(i) = back {
-                        let what = undo[i].1.clone();
+                        let first = undo.swap_remove(i).first;
                         undo.truncate(i);
-                        redo.push((was, what));
-                    } else if let Some((_, what)) = e.detail.starts_with("redid ").then(|| redo.pop()).flatten() {
-                        undo.push((was, what, e.kind, e.actor));
+                        redo.push((was, first));
+                    } else if let Some((_, first)) = e.detail.starts_with("redid ").then(|| redo.pop()).flatten() {
+                        undo.push(Step { was, by: e.actor, first });
                     } else {
-                        undo.push((was, e.detail, e.kind, e.actor));
+                        undo.push(Step { was, by: e.actor.clone(), first: e });
                         redo.clear();
                     }
                 }

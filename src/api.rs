@@ -434,8 +434,12 @@ fn news(p: &Project, since: u64) -> Vec<String> {
             if e.kind == "note" {
                 return format!("left a {}", e.detail);
             }
-            let diff = p.load(&e.revision).and_then(|now| Ok((p.load(now.parent_revision_id.as_deref().unwrap_or(""))?, now))).map(|(was, now)| in_words(&was, &now).join("; ")).unwrap_or_default();
-            if e.detail.starts_with("undid") {
+            let did = |rev: &str| p.load(rev).and_then(|now| Ok((p.load(now.parent_revision_id.as_deref().unwrap_or(""))?, now))).map(|(was, now)| in_words(&was, &now).join("; ")).unwrap_or_default();
+            let diff = did(&e.revision);
+            if let Some(rev) = crate::reject::rejected(e) {
+                let why = ev.iter().find(|m| m.revision == rev && m.why.is_some()).and_then(|m| m.why.clone()).unwrap_or_default();
+                format!("rejected one move of yours, \"{why}\", which had done this: {}. It is out, which did this: {diff}. Everything after it stays. Do not make that move again", did(rev))
+            } else if e.detail.starts_with("undid") {
                 format!("took back a move, which did this: {diff}. Do not make it again")
             } else {
                 format!("cut by hand: {}", if diff.is_empty() { e.detail.clone() } else { diff })
@@ -445,10 +449,19 @@ fn news(p: &Project, since: u64) -> Vec<String> {
 }
 
 /// Where the session stands, with what the person wants first at the top.
+const READ: &str = ".vs/live-read";
+
+/// The last event the agent has been told of.
+pub fn live_read(p: &Project) -> u64 {
+    std::fs::read_to_string(p.dir.join(READ)).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0)
+}
+
 pub fn live_state(p: &Project, since: u64) -> Result<Value> {
     let s = live_now(p)?;
     // The number first: what happens while the rest is read is then news the next time.
     let seen = p.events().last().map_or(0, |e| e.seq);
+    // How far the agent has read, for the editor: a turn that ends unread is followed by another.
+    let _ = crate::store::atomic(&p.dir.join(READ), seen.to_string().as_bytes());
     let t = p.head()?;
     let ft = t.frame_ticks();
     let note = |n: &crate::model::Note| json!({"note": n.id, "body": n.body, "frame": n.start_ticks / ft, "end": n.end_ticks.map(|e| e / ft), "clip": t.clip_at(n.start_ticks / ft).map(|i| i + 1), "keep_sound": n.keep_audio});
@@ -495,6 +508,9 @@ pub fn live_edit(p: &Project, o: &Value) -> Result<Value> {
             let was = t.clone();
             apply_in(p, t, &o["ops"])?;
             crate::session::hold_notes(&was, t);
+            if !was.notes.iter().any(|n| Some(&n.id) == note.as_ref() && n.state == "open") {
+                crate::reject::again(p, &was, t)?;
+            }
             let words = in_words(&was, t);
             if words.is_empty() && serde_json::to_string(&was)? == serde_json::to_string(t)? {
                 bail!("those ops change nothing");

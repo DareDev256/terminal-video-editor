@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.16.0 - 2027-01-02
+
+- In a live session `X` rejects any one move of the agent, not only its last. The first press shows its move on the clip under the playhead: the reason, old and new in point and length, and what else would go back. The second press throws out that move only. Later moves stay where they belong, and the agent is told not to make it again before it may go on. `u` brings it back, esc keeps it.
+- The project refuses the same shot in the same place when the agent tries it again, unless a note of yours asks for it.
+- A clip put back as it was is locked against the agent, like one you cut by hand.
+- Where a later move was built on another clip the rejected one touched, tcpro names that clip and changes nothing.
+- Checked on 2027-01-02 in real sessions on the sample footage with Claude Code, and with Codex and pi on a build from earlier the same night: an early move rejected while the agent was still cutting and another after it had finished. Each time only that clip went, the later ones stayed, and the agent filled the place with something else.
+
 ## 0.15.0 - 2027-01-02
 
 - `tcpro live --agent codex` and `--agent pi`: Codex or pi cuts the live session, not only Claude Code. `TCPRO_LIVE_AGENT` sets it for every session; a session keeps the agent it began with. Each is started with tcpro's nine editing tools and without its own (Codex: no shell, apps, plugins or web search, read-only sandbox, your config left out; pi: no built-in tools, extensions or skills, your other MCP servers switched off).

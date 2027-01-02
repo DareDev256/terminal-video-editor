@@ -6,6 +6,7 @@ a real terminal window, and it has no sound. Pictures come through shared memory
 usage: live-check.py BINARY OUT.mp4 COLSxROWS PROJECT 'step' ... -- program args
 steps: until:EXPR (over clips, seconds, held, notes, moves, ev, head, over, ends; 400 s at most)   wait:SECONDS   key:NAME or key:x
        text:WORDS   shot:NAME (a PNG beside OUT)   sh:COMMAND   check:EXPR (the run fails when it is false)
+       need:EXPR (as check, and the run ends there when it is false)
 """
 import base64, codecs, ctypes, fcntl, io, json, mmap, os, pty, re, select, struct, subprocess, sys, termios, time
 from PIL import Image, ImageDraw, ImageFont
@@ -278,10 +279,12 @@ for s in steps:
         job = subprocess.Popen(what, shell=True)
         while job.poll() is None:
             pump(0.05)
-    elif verb == "check":
+    elif verb in ("check", "need"):
         ok = bool(eval(what, state()))
         bad += not ok
         print("         " + ("true" if ok else "FALSE"), flush=True)
+        if verb == "need" and not ok:
+            break
 if alive:
     os.write(fd, b"\x03")
     pump(1.5)

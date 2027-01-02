@@ -434,3 +434,697 @@ fn a_note_stays_on_its_clip_while_the_agent_works_round_it() {
     ask(json!([{"op": "trim", "clip": 2, "edge": "end", "frames": -12}]));
     assert_eq!(at(&p), 29);
 }
+
+// Rejecting any one move (0.16.0).
+
+use crate::reject::{find, reject, Found, Thing};
+
+fn ask(p: &Project, id: &str) -> Result<Found> {
+    find(p, &p.head().unwrap(), &Thing::Clip(id.into()))
+}
+
+fn throw(p: &Project, id: &str) -> Timeline {
+    let f = ask(p, id).unwrap();
+    reject(p, &f).unwrap().0
+}
+
+/// The main track as (name of the clip, start, length, first frame of the source), in frames.
+fn shape(t: &Timeline) -> Vec<(String, i64, i64, i64)> {
+    t.video().unwrap().clips.iter().map(|c| (c.id.clone(), c.at_ticks / FT, c.duration_ticks / FT, c.source_in_ticks / FT)).collect()
+}
+
+/// A whole cut, less what a reject is allowed to leave behind: the lock.
+fn bare(t: &Timeline) -> String {
+    let mut t = t.clone();
+    t.tracks.iter_mut().flat_map(|k| &mut k.clips).for_each(|c| c.hand = false);
+    t.texts.iter_mut().for_each(|w| w.hand = false);
+    serde_json::to_string(&(&t.tracks, &t.texts, &t.markers, &t.captions, &t.sequence, &t.notes)).unwrap()
+}
+
+fn five(tag: &str) -> Project {
+    let p = live(tag, false);
+    for n in 0..5 {
+        edit(&p, &format!("shot {n}"), json!([{"op": "append_range", "asset": if n % 2 == 0 { "a" } else { "b" }, "in": n * 40, "out": n * 40 + 10 + n}])).unwrap();
+    }
+    p
+}
+
+#[test]
+fn rejecting_the_third_of_five_leaves_the_rest_where_it_belongs() {
+    let p = five("third");
+    let was = shape(&p.head().unwrap());
+    let f = ask(&p, &was[2].0).unwrap();
+    assert_eq!((f.why.as_str(), f.out), ("shot 2", true));
+    assert!(f.what.contains("in 3.33s") && f.what.contains("0.50s long"), "{}", f.what);
+    let (t, _) = reject(&p, &f).unwrap();
+    let now = shape(&t);
+    assert_eq!(now.iter().map(|c| &c.0).collect::<Vec<_>>(), [&was[0].0, &was[1].0, &was[3].0, &was[4].0]);
+    assert_eq!(t.frames(), 10 + 11 + 13 + 14);
+    assert_eq!((now[2].1, now[2].2, now[2].3), (21, 13, 120), "the fourth slid up whole");
+    assert!(t.video().unwrap().clips.iter().all(|c| !c.hand), "nobody cut those by hand");
+    // One step back brings it in again, and forward takes it out again.
+    let (undo, _) = p.steps();
+    let old = p.load(&undo.last().unwrap().0).unwrap();
+    human(&p, |t| { let id = old.revision_id.clone(); t.become_again(old); Ok(format!("undid back to {id}")) });
+    assert_eq!(shape(&p.head().unwrap()), was);
+    assert_eq!(ask(&p, &was[2].0).unwrap().why, "shot 2", "and it can be rejected again");
+}
+
+#[test]
+fn a_rejected_trim_is_undone_and_later_clips_slide() {
+    let p = five("retrim");
+    let was = shape(&p.head().unwrap());
+    edit(&p, "tighter", json!([{"op": "trim", "clip": 2, "edge": "start", "frames": 4}])).unwrap();
+    add(&p, "b", 300).unwrap();
+    let f = ask(&p, &was[1].0).unwrap();
+    assert!(!f.out && f.what.contains("in 1.67s → 1.83s") && f.what.contains("length 0.46s → 0.29s"), "{}", f.what);
+    let (t, _) = reject(&p, &f).unwrap();
+    let now = shape(&t);
+    assert_eq!(now[..5], was[..]);
+    assert_eq!((now.len(), now[5].1), (6, was[4].1 + was[4].2), "the clip added after the trim stays");
+    assert_eq!(t.video().unwrap().clips.iter().map(|c| c.hand).collect::<Vec<_>>(), [false, true, false, false, false, false], "what they put back is theirs, the rest is not");
+    assert!(no(edit(&p, "tighter", json!([{"op": "trim", "clip": 2, "edge": "start", "frames": 4}]))).contains("locked"));
+    // Once more on the same clip reaches the move before: the one that put it there.
+    let f = ask(&p, &was[1].0).unwrap();
+    assert_eq!((f.why.as_str(), f.out), ("shot 1", true));
+    assert_eq!(shape(&reject(&p, &f).unwrap().0).len(), 5);
+}
+
+#[test]
+fn what_they_cut_by_hand_is_not_the_agents_to_reject() {
+    let p = live("mine", true);
+    assert!(ask(&p, "one").err().unwrap().to_string().contains("when the session began"));
+    edit(&p, "tighter", json!([{"op": "trim", "clip": 2, "edge": "end", "frames": -4}])).unwrap();
+    human(&p, |t| crate::edit::trim_edge(t, 1, false, -2));
+    assert!(ask(&p, "two").err().unwrap().to_string().contains("yours"));
+}
+
+#[test]
+fn a_move_on_two_clips_goes_whole_or_not_at_all() {
+    let p = live("two", true);
+    let was = shape(&p.head().unwrap());
+    edit(&p, "later", json!([{"op": "roll", "clip": 1, "frames": 5}])).unwrap();
+    let f = ask(&p, "one").unwrap();
+    assert_eq!(f.also, ["two"]);
+    add(&p, "a", 300).unwrap();
+    assert_eq!(shape(&throw(&p, "one"))[..3], was[..], "both sides of the cut are as they were");
+    // The other side was trimmed again since: that has to go first, and it says so.
+    let p = live("two-b", true);
+    edit(&p, "later", json!([{"op": "roll", "clip": 1, "frames": 5}])).unwrap();
+    edit(&p, "tighter", json!([{"op": "trim", "clip": 2, "edge": "end", "frames": -3}])).unwrap();
+    let e = ask(&p, "one").err().unwrap().to_string();
+    assert!(e.contains("two") && e.contains("first"), "{e}");
+    throw(&p, "two");
+    assert_eq!(shape(&throw(&p, "one")), was);
+    // By their own hand since: theirs stays.
+    let p = live("two-c", true);
+    edit(&p, "later", json!([{"op": "roll", "clip": 1, "frames": 5}])).unwrap();
+    human(&p, |t| crate::edit::trim_edge(t, 1, false, -3));
+    assert!(ask(&p, "one").err().unwrap().to_string().contains("by hand"));
+    // A change of colour on it is no trim: it stays, and the trim goes.
+    let p = live("two-d", true);
+    edit(&p, "later", json!([{"op": "roll", "clip": 1, "frames": 5}])).unwrap();
+    edit(&p, "darker", json!([{"op": "look", "clip": 2, "exposure": -0.5}])).unwrap();
+    let t = throw(&p, "one");
+    assert_eq!((shape(&t), t.video().unwrap().clips[1].fx.look.exposure), (was, -0.5));
+}
+
+#[test]
+fn every_kind_of_move_is_taken_out_without_a_trace_1() { every_kind(0) }
+#[test]
+fn every_kind_of_move_is_taken_out_without_a_trace_2() { every_kind(1) }
+#[test]
+fn every_kind_of_move_is_taken_out_without_a_trace_3() { every_kind(2) }
+#[test]
+fn every_kind_of_move_is_taken_out_without_a_trace_4() { every_kind(3) }
+
+/// Each move alone, and with a clip before it and one behind it since. In four parts, so they run side by side.
+fn every_kind(part: usize) {
+    let sets = [
+        ("insert", json!([{"op": "insert_range", "asset": "b", "in": 200, "out": 212, "frame": 24}])),
+        ("insert-inside", json!([{"op": "insert_range", "asset": "b", "in": 200, "out": 212, "frame": 30}])),
+        ("insert-sound", json!([{"op": "insert_range", "asset": "talk", "in": 200, "out": 212, "frame": 24}])),
+        ("overwrite", json!([{"op": "overwrite_range", "asset": "b", "in": 200, "out": 230, "frame": 20}])),
+        ("connect", json!([{"op": "connect_range", "asset": "b", "in": 200, "out": 212, "frame": 30}])),
+        ("trim-start", json!([{"op": "trim", "clip": 2, "edge": "start", "frames": 6}])),
+        ("trim-longer", json!([{"op": "trim", "clip": 2, "edge": "end", "frames": 30}])),
+        ("trim-talk", json!([{"op": "trim", "clip": 4, "edge": "start", "frames": 6}])),
+        ("slip", json!([{"op": "slip", "clip": 2, "frames": 6}])),
+        ("slide", json!([{"op": "slide", "clip": 2, "frames": 6}])),
+        ("roll", json!([{"op": "roll", "clip": 2, "frames": -6}])),
+        ("blade", json!([{"op": "blade", "frame": 33}])),
+        ("speed", json!([{"op": "speed", "clip": 2, "speed": 2.0}])),
+        ("ramp", json!([{"op": "speed", "clip": 4, "from": 1.0, "to": 2.0}])),
+        ("look", json!([{"op": "look", "clip": 2, "saturation": 0.2}])),
+        ("place", json!([{"op": "place", "clip": 2, "scale": 1.5}])),
+        ("sound", json!([{"op": "sound", "clip": 4, "gain": -6.0}])),
+        ("sound-cut", json!([{"op": "sound_cut", "clip": 3, "frames": -4}])),
+        ("dissolve", json!([{"op": "transition", "clip": 2, "kind": "dissolve", "frames": 8}])),
+        ("move-on", json!([{"op": "move", "clip": 1, "to": 3}])),
+        ("move-up", json!([{"op": "move", "clip": 4, "to": 1}])),
+        ("move-next", json!([{"op": "move", "clip": 1, "to": 2}])),
+        ("delete-and-trim", json!([{"op": "delete", "clip": 1}, {"op": "trim", "clip": 1, "edge": "end", "frames": -5}])),
+        ("words-and-trim", json!([{"op": "trim", "clip": 2, "edge": "end", "frames": -5}, {"op": "text", "text": "NOW", "frame": 26, "frames": 10}, {"op": "marker", "frame": 27, "text": "hit"}, {"op": "set_text", "id": "t1", "text": "TWO"}])),
+        ("both-ends-and-over", json!([{"op": "trim", "clip": 2, "edge": "start", "frames": 3}, {"op": "trim", "clip": 2, "edge": "end", "frames": -3}, {"op": "connect_range", "asset": "b", "in": 0, "out": 5, "frame": 26}])),
+    ];
+    for (name, ops) in sets.into_iter().skip(part).step_by(4) {
+        let p = live(&format!("kind-{name}"), true);
+        // A cut with things on every lane, as it was before the session.
+        p.commit(None, "board", "human", |t| {
+            t.assets.push(Asset { id: "talk".into(), has_audio: true, ..t.assets[0].clone() });
+            crate::ops::append_range(t, "talk", Some(40), Some(70))?;
+            crate::ops::connect_range(t, "song", Some(0), Some(90), 0)?;
+            crate::ops::connect_range(t, "b", Some(100), Some(106), 40)?;
+            crate::words::add(t, &crate::words::Change { text: Some("ONE".into()), frame: Some(28), frames: Some(12), ..Default::default() })?;
+            crate::edit::marker(t, 50, Some("turn"))?;
+            crate::ops::add_note(t, 44, None, "keep", true)?;
+            t.notes[0].state = "done".into();
+            Ok("ready".into())
+        }).unwrap();
+        let b = p.head().unwrap();
+        edit(&p, name, ops.clone()).unwrap();
+        let a = p.head().unwrap();
+        let hit: Vec<String> = a.tracks.iter().flat_map(|k| &k.clips).map(|c| c.id.clone()).filter(|id| ask(&p, id).is_ok_and(|f| f.why == name)).collect();
+        assert!(!hit.is_empty(), "{name}: no clip shows it");
+        for id in &hit {
+            let f = ask(&p, id).unwrap();
+            assert!(!f.what.is_empty(), "{name}");
+            let q = Project { dir: p.dir.with_file_name(format!("{name}-{id}")) };
+            assert!(std::process::Command::new("cp").args(["-R"]).arg(&p.dir).arg(&q.dir).status().unwrap().success());
+            let t = reject(&q, &ask(&q, id).unwrap()).unwrap().0;
+            assert_eq!(bare(&t), bare(&b), "{name}, on {id}");
+            // With a clip before it and one behind it since, both stay, and nothing else differs.
+            let all = |p: &Project| {
+                edit(p, "opening", json!([{"op": "insert_range", "asset": "b", "in": 300, "out": 307, "frame": 0}])).unwrap();
+                edit(p, "ending", json!([{"op": "append_range", "asset": "a", "in": 400, "out": 409}])).unwrap();
+            };
+            let (r, o) = (p.dir.with_file_name(format!("{name}-{id}-r")), p.dir.with_file_name(format!("{name}-{id}-o")));
+            for to in [&r, &o] {
+                assert!(std::process::Command::new("cp").args(["-R"]).arg(&p.dir).arg(to).status().unwrap().success());
+            }
+            let (r, o) = (Project { dir: r }, Project { dir: o });
+            all(&r);
+            let t = reject(&r, &ask(&r, id).unwrap()).unwrap().0;
+            // The same two clips on the cut as it was before the move.
+            human(&o, |t| { let id = b.revision_id.clone(); t.become_again(b.clone()); Ok(format!("undid back to {id}")) });
+            all(&o);
+            let want = o.head().unwrap();
+            assert_eq!(shape(&t).iter().map(|c| (c.1, c.2, c.3)).collect::<Vec<_>>(), shape(&want).iter().map(|c| (c.1, c.2, c.3)).collect::<Vec<_>>(), "{name}, on {id}, with more after it");
+            let rest = |t: &Timeline| {
+                let mut v: Vec<_> = t.tracks.iter().skip(1).flat_map(|k| &k.clips).map(|c| (c.asset_id.clone(), c.at_ticks, c.duration_ticks, c.source_in_ticks)).collect();
+                v.sort();
+                (v, t.texts.iter().map(|w| (w.text.clone(), w.at_ticks)).collect::<Vec<_>>(), t.markers.clone(), t.notes.iter().map(|n| n.start_ticks).collect::<Vec<_>>())
+            };
+            assert_eq!(rest(&t), rest(&want), "{name}, on {id}, the other lanes");
+        }
+    }
+}
+
+#[test]
+fn what_hangs_on_a_rejected_clip_goes_with_it_and_is_named() {
+    let p = five("hangs");
+    let was = shape(&p.head().unwrap());
+    edit(&p, "a name", json!([{"op": "text", "text": "SINTEL", "frame": was[2].1 + 1, "frames": 5}])).unwrap();
+    edit(&p, "a face", json!([{"op": "connect_range", "asset": "b", "in": 0, "out": 4, "frame": was[3].1 + 1}])).unwrap();
+    human(&p, |t| crate::ops::place_over(t, "song", 0));
+    let f = ask(&p, &was[2].0).unwrap();
+    assert!(f.with.contains("SINTEL") && !f.with.contains("b "), "{}", f.with);
+    let (t, _) = reject(&p, &f).unwrap();
+    assert!(t.texts.is_empty());
+    let over = &t.tracks[1].clips[0];
+    assert_eq!(over.at_ticks / FT, was[3].1 + 1 - was[2].2, "the one over the next clip travels with that");
+    assert!(t.tracks.iter().any(|k| k.clips.iter().any(|c| c.asset_id == "song" && c.at_ticks == 0)), "the music stays");
+}
+
+#[test]
+fn a_text_of_the_agents_can_be_rejected_too() {
+    let p = live("title", true);
+    edit(&p, "a name", json!([{"op": "text", "text": "ONE", "frame": 3, "frames": 10}])).unwrap();
+    edit(&p, "later", json!([{"op": "set_text", "id": "t1", "text": "TWO"}])).unwrap();
+    add(&p, "a", 200).unwrap();
+    let id = Thing::Text("t1".into());
+    let go = || { let f = find(&p, &p.head().unwrap(), &id).unwrap(); reject(&p, &f).unwrap().0 };
+    let t = go();
+    assert_eq!((t.texts[0].text.as_str(), t.texts[0].hand, t.frames()), ("ONE", true, 96));
+    assert!(go().texts.is_empty());
+}
+
+#[test]
+fn the_agent_is_told_which_move_was_rejected_before_it_goes_on() {
+    let p = five("told");
+    let old = seen(&p);
+    let id = ids(&p)[2].clone();
+    throw(&p, &id);
+    let late = api::live_edit(&p, &json!({"why": "next", "seen": old, "ops": [{"op": "append_range", "asset": "b", "in": 0, "out": 24}]}));
+    let said = no(late);
+    assert!(said.contains("rejected") && said.contains("shot 2") && said.contains("Do not make that move again"), "{said}");
+    let news = api::live_state(&p, old).unwrap()["news"].as_array().unwrap().clone();
+    assert!(news.len() == 1 && news[0].as_str().unwrap().contains("added at") && news[0].as_str().unwrap().contains("removed"), "{news:?}");
+    assert!(!p.events().last().unwrap().detail.is_empty() && !crate::reject::plain(&p.events().last().unwrap().detail).contains("r0"), "no number where a person reads it");
+    add(&p, "b", 0).unwrap();
+}
+
+#[test]
+fn notes_stay_on_their_pictures_and_the_one_it_settled_opens_again() {
+    let p = five("notes-r");
+    let was = shape(&p.head().unwrap());
+    note_on(&p, was[1].1 + 2, "too slow");
+    api::live_edit(&p, &json!({"why": "faster", "note": "n1", "seen": seen(&p), "ops": [{"op": "trim", "clip": 2, "edge": "start", "frames": 4}]})).unwrap();
+    // On the second frame of what is left: the seventh of the whole clip.
+    note_on(&p, was[1].1 + 2, "this face");
+    let four = p.head().unwrap().video().unwrap().clips[3].at_ticks / FT;
+    note_on(&p, four + 1, "and here");
+    let f = ask(&p, &was[1].0).unwrap();
+    assert_eq!(f.note.as_deref(), Some("too slow"));
+    let (t, _) = reject(&p, &f).unwrap();
+    assert_eq!(t.notes.iter().map(|n| (n.start_ticks / FT, n.state.as_str())).collect::<Vec<_>>(), [(was[1].1 + 2, "open"), (was[1].1 + 6, "open"), (was[3].1 + 1, "open")]);
+}
+
+#[test]
+fn a_second_press_on_another_cut_than_the_one_shown_does_nothing() {
+    let p = five("stale");
+    let f = ask(&p, &ids(&p)[2]).unwrap();
+    add(&p, "b", 300).unwrap();
+    assert!(reject(&p, &f).err().unwrap().to_string().contains("look again"));
+    assert_eq!(ids(&p).len(), 6);
+}
+
+#[test]
+fn a_move_that_was_undone_is_not_the_one_found() {
+    let p = live("undone", true);
+    edit(&p, "first", json!([{"op": "trim", "clip": 2, "edge": "end", "frames": -2}])).unwrap();
+    edit(&p, "second", json!([{"op": "trim", "clip": 2, "edge": "end", "frames": -3}])).unwrap();
+    take_back(&p).unwrap();
+    assert_eq!(ask(&p, "two").unwrap().why, "first");
+    let (_, redo) = p.steps();
+    let again = p.load(&redo.last().unwrap().0).unwrap();
+    human(&p, |t| { let id = again.revision_id.clone(); t.become_again(again); Ok(format!("redid {id}")) });
+    assert_eq!(ask(&p, "two").unwrap().why, "second", "brought back, it is the agent's move still");
+}
+
+#[test]
+fn the_only_clip_can_be_rejected_and_the_cut_begins_again() {
+    let p = live("only", false);
+    add(&p, "a", 0).unwrap();
+    let t = throw(&p, &ids(&p)[0]);
+    assert_eq!(t.frames(), 0);
+    add(&p, "b", 0).unwrap();
+}
+
+#[test]
+fn a_clip_that_comes_back_does_not_take_the_name_a_newer_one_has_now() {
+    let p = five("names");
+    let was = shape(&p.head().unwrap());
+    edit(&p, "without the first", json!([{"op": "delete", "clip": 1}, {"op": "trim", "clip": 1, "edge": "end", "frames": -3}])).unwrap();
+    add(&p, "a", 400).unwrap();
+    assert!(ids(&p).contains(&was[0].0), "the name must be taken again for this to say anything");
+    let t = throw(&p, &was[1].0);
+    let now = shape(&t);
+    assert_eq!(now.iter().map(|c| (c.2, c.3)).collect::<Vec<_>>()[..5], was.iter().map(|c| (c.2, c.3)).collect::<Vec<_>>()[..]);
+    assert_eq!((now.len(), now.iter().map(|c| &c.0).collect::<std::collections::BTreeSet<_>>().len()), (6, 6), "{now:?}");
+}
+
+// What the second reader (Codex, 2027-01-02) found in the first version of it.
+
+/// A move of the agent that no operation of its own makes in one go.
+fn agents(p: &Project, why: &str, change: impl FnOnce(&mut Timeline) -> Result<String>) {
+    let m = crate::session::Move { why: why.into(), note: None, seen: seen(p) };
+    let _l = p.lock().unwrap();
+    p.commit_locked(None, "edit", "agent", Some(&m), change).unwrap();
+}
+
+#[test]
+fn a_neighbour_is_as_it_was_and_stays_free() {
+    let p = live("free", true);
+    edit(&p, "later", json!([{"op": "roll", "clip": 1, "frames": 5}])).unwrap();
+    let t = throw(&p, "one");
+    assert_eq!(t.video().unwrap().clips.iter().map(|c| c.hand).collect::<Vec<_>>(), [true, false, false]);
+}
+
+#[test]
+fn a_colour_changed_twice_is_not_overwritten() {
+    let p = live("grade", true);
+    edit(&p, "warm", json!([{"op": "trim", "clip": 1, "edge": "end", "frames": -2}, {"op": "look", "clip": 2, "warmth": 0.3}])).unwrap();
+    human(&p, |t| { t.tracks[0].clips[1].fx.look.exposure = 0.5; Ok("brighter".into()) });
+    assert!(ask(&p, "one").err().unwrap().to_string().contains("by hand"));
+    assert_eq!(p.head().unwrap().video().unwrap().clips[1].fx.look.exposure, 0.5);
+}
+
+#[test]
+fn a_rejected_order_is_undone_though_another_clip_moved_since() {
+    let p = live("order", true);
+    add(&p, "b", 300).unwrap();
+    let was = ids(&p);
+    edit(&p, "two last", json!([{"op": "move", "clip": 2, "to": 4}])).unwrap();
+    let now = ids(&p);
+    edit(&p, "one last", json!([{"op": "move", "clip": 1, "to": 4}])).unwrap();
+    assert_eq!(ids(&p), [&now[1], &now[2], &now[3], &now[0]].map(|s| s.clone()));
+    throw(&p, "two");
+    assert_eq!(ids(&p), [&was[1], &was[2], &was[3], &was[0]].map(|s| s.clone()), "as if only the later one had been made");
+}
+
+#[test]
+fn gaps_of_a_cut_from_elsewhere_stay_when_only_a_colour_is_rejected() {
+    let p = live("gaps", true);
+    human(&p, |t| { t.tracks[0].clips[1].at_ticks += 24 * FT; t.tracks[0].clips[2].at_ticks += 24 * FT; Ok("imported".into()) });
+    let was = shape(&p.head().unwrap());
+    p.commit(None, "note", "human", |t| { t.tracks[0].clips.iter_mut().for_each(|c| c.hand = false); Ok("free".into()) }).unwrap();
+    edit(&p, "darker", json!([{"op": "look", "clip": 1, "exposure": -0.5}])).unwrap();
+    assert_eq!(shape(&throw(&p, "one")), was);
+}
+
+#[test]
+fn what_lies_on_a_newer_clip_stays_there_when_its_name_is_an_old_one() {
+    let p = five("names-2");
+    let was = shape(&p.head().unwrap());
+    edit(&p, "without the first", json!([{"op": "delete", "clip": 1}, {"op": "trim", "clip": 1, "edge": "end", "frames": -3}])).unwrap();
+    add(&p, "a", 400).unwrap();
+    let at = |t: &Timeline| t.video().unwrap().clips.last().unwrap().at_ticks / FT + 2;
+    let spot = at(&p.head().unwrap());
+    note_on(&p, spot, "this one");
+    human(&p, |t| { crate::edit::marker(t, spot, Some("hit"))?; Ok("marker".into()) });
+    let t = throw(&p, &was[1].0);
+    assert_eq!((t.notes[0].start_ticks / FT, t.markers[0].at_ticks / FT), (at(&t), at(&t)));
+}
+
+#[test]
+fn a_rejected_move_is_refused_when_it_is_made_again_and_another_is_not() {
+    let p = five("again");
+    let was = shape(&p.head().unwrap());
+    let same = json!([{"op": "insert_range", "asset": "a", "in": 80, "out": 92, "frame": was[2].1}]);
+    throw(&p, &was[2].0);
+    let e = no(edit(&p, "once more", same.clone()));
+    assert!(e.contains("rejected this move") && e.contains("shot 2"), "{e}");
+    assert_eq!(ids(&p).len(), 4);
+    // Nearly the same part is the same.
+    no(edit(&p, "a little later", json!([{"op": "insert_range", "asset": "a", "in": 83, "out": 99, "frame": was[2].1}])));
+    // Another part of it, another shot, or the same one elsewhere is a move of its own.
+    edit(&p, "another part", json!([{"op": "insert_range", "asset": "a", "in": 300, "out": 312, "frame": was[2].1}])).unwrap();
+    edit(&p, "elsewhere", json!([{"op": "append_range", "asset": "a", "in": 80, "out": 92}])).unwrap();
+    // A note may ask for it.
+    let p = five("again-note");
+    throw(&p, &was[2].0);
+    note_on(&p, was[2].1 + 1, "no, bring the old one back here");
+    api::live_edit(&p, &json!({"why": "back", "note": "n1", "seen": seen(&p), "ops": same})).unwrap();
+}
+
+#[test]
+fn a_sound_the_agent_took_out_comes_back_and_the_picture_stays() {
+    let p = live("mute", true);
+    human(&p, |t| {
+        t.assets.push(Asset { id: "talk".into(), has_audio: true, ..t.assets[0].clone() });
+        Ok("footage".into())
+    });
+    add(&p, "talk", 100).unwrap();
+    let id = ids(&p)[3].clone();
+    let b = p.head().unwrap();
+    let sound = b.tracks.iter().flat_map(|k| &k.clips).find(|c| c.asset_id == "talk" && c.id != id).unwrap().clone();
+    agents(&p, "quiet", |t| { t.tracks.iter_mut().for_each(|k| k.clips.retain(|c| c.id != sound.id)); Ok("sound out".into()) });
+    let f = ask(&p, &id).unwrap();
+    assert_eq!((f.why.as_str(), f.out), ("quiet", false));
+    assert!(f.what.contains("sound"), "{}", f.what);
+    let t = throw(&p, &id);
+    assert_eq!((ids(&p).len(), t.tracks.iter().flat_map(|k| &k.clips).filter(|c| c.asset_id == "talk").count()), (4, 2));
+}
+
+#[test]
+fn a_marker_renamed_twice_keeps_its_newest_words() {
+    let p = live("marker", true);
+    human(&p, |t| { crate::edit::marker(t, 30, Some("one"))?; Ok("marker".into()) });
+    agents(&p, "renamed", |t| { crate::edit::trim_edge(t, 0, false, -2)?; t.markers[0].text = "two".into(); Ok("trimmed".into()) });
+    human(&p, |t| { t.markers[0].text = "three".into(); Ok("renamed".into()) });
+    let t = throw(&p, "one");
+    assert_eq!(t.markers.iter().map(|m| (m.text.as_str(), m.at_ticks / FT)).collect::<Vec<_>>(), [("three", 30)]);
+}
+
+#[test]
+fn music_comes_back_to_its_own_lane_and_time() {
+    let p = live("bed", true);
+    p.commit(None, "board", "human", |t| {
+        crate::ops::connect_range(t, "song", Some(0), Some(60), 5)?;
+        t.tracks.iter_mut().find(|k| k.kind == "audio").unwrap().role = "music".into();
+        Ok("music".into())
+    }).unwrap();
+    let lanes = |t: &Timeline| t.tracks.iter().map(|k| (k.id.clone(), k.role.clone(), k.clips.iter().map(|c| (c.asset_id.clone(), c.at_ticks)).collect::<Vec<_>>())).collect::<Vec<_>>();
+    let was = lanes(&p.head().unwrap());
+    agents(&p, "no music", |t| {
+        t.tracks.iter_mut().filter(|k| k.role == "music").for_each(|k| k.clips.clear());
+        t.tracks[0].clips[0].fx.look.exposure = -0.2;
+        Ok("quiet".into())
+    });
+    assert_eq!(lanes(&throw(&p, "one")), was);
+}
+
+#[test]
+fn what_was_put_on_the_second_half_since_stays_on_its_picture() {
+    let p = live("half", true);
+    edit(&p, "a cut here", json!([{"op": "blade", "frame": 33}])).unwrap();
+    add(&p, "b", 300).unwrap();
+    note_on(&p, 40, "this face");
+    human(&p, |t| {
+        crate::edit::marker(t, 41, Some("hit"))?;
+        crate::words::add(t, &crate::words::Change { text: Some("NOW".into()), frame: Some(42), frames: Some(3), ..Default::default() })?;
+        crate::ops::connect_range(t, "b", Some(0), Some(3), 43)?;
+        Ok("four things".into())
+    });
+    let t = throw(&p, "two");
+    assert_eq!(ids(&p).len(), 4);
+    assert_eq!((t.notes[0].start_ticks / FT, t.markers[0].at_ticks / FT, t.texts[0].at_ticks / FT, t.tracks[1].clips[0].at_ticks / FT), (40, 41, 42, 43));
+}
+
+#[test]
+fn of_two_that_changed_places_only_one_had_to_move() {
+    let p = live("places", true);
+    add(&p, "b", 300).unwrap();
+    let was = ids(&p);
+    edit(&p, "one later", json!([{"op": "move", "clip": 1, "to": 2}])).unwrap();
+    edit(&p, "two last", json!([{"op": "move", "clip": 1, "to": 4}])).unwrap();
+    throw(&p, "one");
+    assert_eq!(ids(&p), [&was[0], &was[2], &was[3], &was[1]].map(|s| s.clone()));
+}
+
+// Its second round.
+
+#[test]
+fn of_two_neighbours_that_both_moved_the_one_before_it_counts() {
+    let p = live("order-2", true);
+    add(&p, "b", 300).unwrap();
+    add(&p, "a", 400).unwrap();
+    let w = ids(&p);
+    edit(&p, "b last", json!([{"op": "move", "clip": 3, "to": 5}])).unwrap();
+    edit(&p, "c before a", json!([{"op": "move", "clip": 3, "to": 2}])).unwrap();
+    assert_eq!(ids(&p), [&w[0], &w[3], &w[1], &w[4], &w[2]].map(|s| s.clone()));
+    throw(&p, &w[2]);
+    assert_eq!(ids(&p), [&w[0], &w[3], &w[1], &w[2], &w[4]].map(|s| s.clone()));
+}
+
+#[test]
+fn the_same_footage_put_in_elsewhere_is_no_second_half() {
+    let p = live("no-half", true);
+    // The first clip is cut to its first half, and its second half goes to the end.
+    edit(&p, "split up", json!([{"op": "trim", "clip": 1, "edge": "end", "frames": -12}, {"op": "append_range", "asset": "a", "in": 36, "out": 48}])).unwrap();
+    human(&p, |t| {
+        let at = t.video().unwrap().clips[3].at_ticks / FT + 2;
+        crate::words::add(t, &crate::words::Change { text: Some("END".into()), frame: Some(at), frames: Some(3), ..Default::default() })
+    });
+    let f = ask(&p, "one").unwrap();
+    assert!(f.with.contains("END"), "{}", f.with);
+    assert!(throw(&p, "one").texts.is_empty(), "the words go with the shot they were on");
+}
+
+#[test]
+fn a_cut_through_a_clip_is_not_taken_for_the_shot_they_rejected() {
+    let p = live("blade-again", true);
+    edit(&p, "twice", json!([{"op": "insert_range", "asset": "a", "in": 36, "out": 48, "frame": 24}])).unwrap();
+    let id = ids(&p)[1].clone();
+    throw(&p, &id);
+    no(edit(&p, "twice again", json!([{"op": "insert_range", "asset": "a", "in": 36, "out": 48, "frame": 24}])));
+    edit(&p, "in two", json!([{"op": "blade", "frame": 12}])).unwrap();
+}
+
+#[test]
+fn a_cutaway_is_refused_where_it_was_and_not_elsewhere_on_the_same_shot() {
+    let p = live("cutaway", false);
+    edit(&p, "long", json!([{"op": "append_range", "asset": "a", "in": 0, "out": 300}])).unwrap();
+    let over = |at: i64| json!([{"op": "connect_range", "asset": "b", "in": 0, "out": 12, "frame": at}]);
+    edit(&p, "a face", over(20)).unwrap();
+    let id = p.head().unwrap().tracks[1].clips[0].id.clone();
+    throw(&p, &id);
+    no(edit(&p, "a face again", over(24)));
+    edit(&p, "a face later", over(200)).unwrap();
+}
+
+#[test]
+fn a_renamed_marker_they_took_out_stays_out() {
+    let p = live("marker-2", true);
+    human(&p, |t| { crate::edit::marker(t, 30, Some("one"))?; Ok("marker".into()) });
+    agents(&p, "renamed", |t| { crate::edit::trim_edge(t, 0, false, -2)?; t.markers[0].text = "two".into(); Ok("trimmed".into()) });
+    human(&p, |t| { t.markers.clear(); Ok("out".into()) });
+    assert!(throw(&p, "one").markers.is_empty());
+}
+
+#[test]
+fn the_editor_knows_how_far_the_agent_has_read() {
+    let p = five("read");
+    throw(&p, &ids(&p)[2]);
+    let n = p.events().last().unwrap().seq;
+    assert!(api::live_read(&p) < n);
+    seen(&p);
+    assert!(api::live_read(&p) >= n);
+}
+
+// Its third round.
+
+#[test]
+fn every_later_change_of_order_is_kept() {
+    let p = live("order-3", true);
+    for n in 0..4 {
+        add(&p, "b", 100 + n * 40).unwrap();
+    }
+    let w = ids(&p);
+    let to = |clip: i64, to: i64| edit(&p, &format!("{clip} to {to}"), json!([{"op": "move", "clip": clip, "to": to}])).unwrap();
+    to(2, 7);
+    // A behind D, then G to the front.
+    to(1, 3);
+    to(6, 1);
+    assert_eq!(ids(&p), [6, 2, 3, 0, 4, 5, 1].map(|i| w[i].clone()));
+    throw(&p, "two");
+    assert_eq!(ids(&p), [6, 1, 2, 3, 0, 4, 5].map(|i| w[i].clone()));
+}
+
+#[test]
+fn a_title_that_comes_back_does_not_push_out_a_newer_one() {
+    let p = live("titles", true);
+    p.commit(None, "board", "human", |t| crate::words::add(t, &crate::words::Change { text: Some("OLD".into()), frame: Some(3), frames: Some(5), ..Default::default() })).unwrap();
+    agents(&p, "quieter", |t| { t.texts.clear(); crate::edit::trim_edge(t, 0, false, -2)?; Ok("trimmed".into()) });
+    human(&p, |t| crate::words::add(t, &crate::words::Change { text: Some("NEW".into()), frame: Some(30), frames: Some(5), ..Default::default() }));
+    assert_eq!(p.head().unwrap().texts[0].id, "t1", "the name must be taken again for this to say anything");
+    let t = throw(&p, "one");
+    let mut said: Vec<_> = t.texts.iter().map(|w| (w.text.as_str(), w.at_ticks / FT)).collect();
+    said.sort();
+    assert_eq!(said, [("NEW", 32), ("OLD", 3)]);
+    assert_ne!(t.texts[0].id, t.texts[1].id);
+}
+
+#[test]
+fn a_marker_a_roll_left_standing_is_known_again() {
+    let p = live("marker-3", true);
+    human(&p, |t| { crate::edit::marker(t, 25, Some("old"))?; Ok("marker".into()) });
+    agents(&p, "rolled", |t| { crate::edit::roll(t, 0, 4)?; t.markers[0].text = "new".into(); Ok("rolled".into()) });
+    human(&p, |t| { t.markers.clear(); Ok("out".into()) });
+    assert!(throw(&p, "one").markers.is_empty());
+}
+
+/// Long runs of changes by both, with rejects in between: whatever is thrown out, nothing else is lost, doubled or changed.
+fn run_of_changes(seed: u64) -> i64 {
+    let p = live(&format!("run{seed}"), true);
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut roll = |n: i64| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; (x % n.max(1) as u64) as i64 };
+    let (mut done, mut refused) = (0, 0);
+    for step in 0..60 {
+        let t = p.head().unwrap();
+        let (n, end) = (ids(&p).len() as i64, t.frames());
+        let (c, f) = (roll(n) + 1, roll(end.max(1)));
+        let (from, asset) = (roll(400), if roll(2) == 0 { "a" } else { "b" });
+        let op = match roll(13) {
+            0 | 1 => json!({"op": "append_range", "asset": asset, "in": from, "out": from + 8 + roll(20)}),
+            2 => json!({"op": "insert_range", "asset": asset, "in": from, "out": from + 8 + roll(20), "frame": f}),
+            3 => json!({"op": "overwrite_range", "asset": asset, "in": from, "out": from + 6 + roll(20), "frame": f}),
+            4 => json!({"op": "connect_range", "asset": asset, "in": from, "out": from + 3 + roll(9), "frame": f}),
+            5 | 6 => json!({"op": "trim", "clip": c, "edge": if roll(2) == 0 { "start" } else { "end" }, "frames": roll(9) - 4}),
+            7 | 8 => json!({"op": "move", "clip": c, "to": roll(n) + 1}),
+            9 => json!({"op": "roll", "clip": c, "frames": roll(7) - 3}),
+            10 => json!({"op": "blade", "frame": f}),
+            11 => json!({"op": "delete", "clip": c}),
+            _ => json!({"op": "text", "text": format!("w{step}"), "frame": f, "frames": 6}),
+        };
+        if roll(5) == 0 {
+            // Theirs, when it can be done at all.
+            let _ = p.commit(None, "edit", "human", |t| { let was = t.clone(); api::apply(t, &json!([op]))?; session_hold(&was, t); Ok("by hand".into()) });
+        } else {
+            let _ = edit(&p, &format!("s{step}"), json!([op]));
+        }
+        if roll(3) != 0 {
+            continue;
+        }
+        let h = p.head().unwrap();
+        let all: Vec<Clip> = h.tracks.iter().flat_map(|k| k.clips.clone()).collect();
+        if all.is_empty() {
+            continue;
+        }
+        let id = all[roll(all.len() as i64) as usize].id.clone();
+        let Ok(f) = ask(&p, &id) else { refused += 1; continue };
+        let (rev, what) = (f.rev.clone(), format!("seed {seed}, step {step}, {id}, {}: {}", f.why, f.what));
+        let (t, f) = reject(&p, &f).unwrap();
+        done += 1;
+        let a = p.load(&rev).unwrap();
+        let b = p.load(a.parent_revision_id.as_deref().unwrap()).unwrap();
+        let find = |t: &Timeline, id: &str| t.tracks.iter().flat_map(|k| &k.clips).find(|c| c.id == id).map(|c| (c.asset_id.clone(), c.source_in_ticks, c.duration_ticks));
+        let now: Vec<String> = t.tracks.iter().flat_map(|k| &k.clips).map(|c| c.id.clone()).collect();
+        assert_eq!(now.iter().collect::<std::collections::BTreeSet<_>>().len(), now.len(), "a name twice: {what}");
+        let v = &t.video().unwrap().clips;
+        assert!(v.windows(2).all(|w| w[0].end() == w[1].at_ticks) && v.iter().all(|c| c.duration_ticks > 0 && c.source_in_ticks >= 0), "a hole: {what}");
+        for k in &t.tracks {
+            let mut c: Vec<_> = k.clips.iter().map(|c| (c.at_ticks, c.end())).collect();
+            c.sort();
+            assert!(c.windows(2).all(|w| w[0].1 <= w[1].0), "one over the other on {}: {what}", k.id);
+        }
+        // What the move did not touch is as it is today.
+        let free: Vec<&Clip> = all.iter().filter(|c| find(&a, &c.id) == find(&b, &c.id) || find(&h, &c.id).is_some() && find(&a, &c.id).is_none()).collect();
+        for c in &free {
+            match find(&t, &c.id) {
+                Some(n) => assert_eq!(Some(n), find(&h, &c.id), "changed {}: {what}", c.id),
+                None => assert!(h.video().unwrap().clips.iter().all(|m| m.id != c.id) && f.with.contains(&c.name), "lost {}: {what} ({})", c.id, f.with),
+            }
+        }
+        for w in &h.texts {
+            let brought = a.texts.iter().any(|o| o.id == w.id && o.text == w.text) && !b.texts.iter().any(|o| o.id == w.id);
+            assert!(t.texts.iter().any(|o| o.text == w.text) || brought || f.with.contains(&w.text), "lost {}: {what} ({})", w.text, f.with);
+        }
+        // The rest stands in the order it stands in today, unless the move was one of order.
+        if crate::session::shuffled(&b, &a).is_empty() {
+            let order = |t: &Timeline| t.video().unwrap().clips.iter().map(|c| c.id.clone()).filter(|id| free.iter().any(|c| &c.id == id)).collect::<Vec<_>>();
+            assert_eq!(order(&t), order(&h), "order: {what}");
+        }
+    }
+    eprintln!("seed {seed}: {done} rejected, {refused} refused");
+    done
+}
+/// `TCPRO_RUNS`: how many runs in each of the four parts, when more than the usual few are wanted.
+fn runs(part: u64) {
+    let n: u64 = std::env::var("TCPRO_RUNS").ok().and_then(|n| n.parse().ok()).unwrap_or(3);
+    let done: i64 = (0..n).map(|i| run_of_changes(1 + part + 4 * i)).sum();
+    assert!(done >= 4 * n as i64, "{done} rejected in {n} runs: too few to say anything");
+}
+fn session_hold(was: &Timeline, t: &mut Timeline) { crate::session::hold_notes(was, t) }
+#[test]
+fn long_runs_lose_nothing_1() { runs(0) }
+#[test]
+fn long_runs_lose_nothing_2() { runs(1) }
+#[test]
+fn long_runs_lose_nothing_3() { runs(2) }
+#[test]
+fn long_runs_lose_nothing_4() { runs(3) }
+
+#[test]
+fn a_newer_clip_stays_between_the_two_it_is_between_when_the_one_beside_it_goes_back() {
+    let p = live("between", true);
+    add(&p, "b", 300).unwrap();
+    let w = ids(&p);
+    edit(&p, "b later", json!([{"op": "move", "clip": 2, "to": 3}])).unwrap();
+    let at = p.head().unwrap().video().unwrap().clips[3].at_ticks / FT;
+    edit(&p, "a new one", json!([{"op": "insert_range", "asset": "a", "in": 200, "out": 210, "frame": at}])).unwrap();
+    let new = ids(&p)[3].clone();
+    throw(&p, "two");
+    assert_eq!(ids(&p), [&w[0], &w[1], &w[2], &new, &w[3]].map(|s| s.clone()));
+}
+
+#[test]
+fn a_clip_that_comes_back_stands_behind_its_old_neighbour() {
+    let p = live("neighbour", true);
+    edit(&p, "without two", json!([{"op": "delete", "clip": 2}, {"op": "trim", "clip": 2, "edge": "end", "frames": -3}])).unwrap();
+    edit(&p, "a new one", json!([{"op": "insert_range", "asset": "a", "in": 200, "out": 210, "frame": 24}])).unwrap();
+    let new = ids(&p)[1].clone();
+    throw(&p, "three");
+    assert_eq!(ids(&p), ["one", "two", &new, "three"]);
+}

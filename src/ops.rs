@@ -446,7 +446,7 @@ fn own_sound(t: &mut Timeline, asset: &str, name: &str, at: i64, dur: i64, src: 
     settle(t, "audio", "", c);
 }
 
-fn fresh_id(t: &Timeline) -> String {
+pub(crate) fn fresh_id(t: &Timeline) -> String {
     (1..).map(|n| format!("c{n}")).find(|id| t.tracks.iter().flat_map(|k| &k.clips).all(|c| &c.id != id)).unwrap()
 }
 

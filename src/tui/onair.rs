@@ -2,6 +2,7 @@
 //! the person watches, and space stops everything where it stands.
 use super::*;
 use crate::agent::{self, Agent};
+use crate::reject::{self, Found, Thing};
 use crate::session::{self, Session};
 use crate::store::Event;
 
@@ -16,6 +17,8 @@ const REST: f64 = 2.5;
 const ROOM: f64 = 0.5;
 /// What the agent does between moves is said once its last reason has had time to be read.
 const READ: f64 = 2.6;
+/// A second X sooner than this is the first one kept down: terminals repeat a held key after about half a second.
+const HELD: Duration = Duration::from_millis(600);
 
 #[derive(Default)]
 pub(super) struct OnAir {
@@ -38,6 +41,14 @@ pub(super) struct OnAir {
     rest: Option<Instant>,
     /// frames the timeline has room for: from, to, since
     room: Option<(f64, f64, Instant)>,
+    /// the move a first press of X showed: a second one throws it out
+    ask: Option<Found>,
+    /// and it has been on screen
+    shown: bool,
+    /// when X came last, held or pressed
+    x_at: Option<Instant>,
+    /// the last reject, by its number in the log, until the agent is started again: it is woken for one it has not read
+    told_off: Option<u64>,
 }
 
 struct Tag {
@@ -309,7 +320,7 @@ impl App {
             return;
         }
         match agent::start(&p, &s.brief) {
-            Ok(a) => (self.air.agent, self.air.done, self.air.failed) = (Some(a), false, false),
+            Ok(a) => (self.air.agent, self.air.done, self.air.failed, self.air.told_off) = (Some(a), false, false, None),
             Err(e) => self.air_failed(format!("{e:#}")),
         }
     }
@@ -358,7 +369,7 @@ impl App {
         }
         self.air_read();
         let open = self.t.as_ref().is_some_and(|t| t.notes.iter().any(|n| n.state == "open"));
-        if open || !self.air.done {
+        if open || !self.air.done || self.air_unread() {
             self.air.done = false;
             self.air_wake();
         }
@@ -390,6 +401,21 @@ impl App {
             self.air_end();
             return true;
         }
+        let asked = self.air_asked().is_some();
+        if k.code == KeyCode::Char('X') && !k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) && self.edit.is_none() && self.lib.is_none() {
+            let held = k.kind == KeyEventKind::Repeat || self.air.x_at.replace(Instant::now()).is_some_and(|t| t.elapsed() < HELD) || !self.air.shown;
+            match (asked, held) {
+                (false, _) if k.kind != KeyEventKind::Repeat => self.air_ask(),
+                (true, false) => self.air_reject(),
+                // A key kept down is one press: what it would throw out has not been read yet.
+                _ => {}
+            }
+            return true;
+        }
+        if self.air.ask.take().is_some() && asked && k.code == KeyCode::Esc {
+            self.say("It stays · space goes on");
+            return true;
+        }
         if !self.air.held() && ((self.air.running() && !harmless(self.keys, k)) || k.code == KeyCode::Char('n')) {
             self.air_hold();
         }
@@ -404,6 +430,82 @@ impl App {
                 self.air_read();
                 self.air = OnAir::default();
                 self.say("The live session is over. This is an ordinary cut now, and it stays yours");
+            }
+            Err(e) => self.fail(e),
+        }
+    }
+
+    fn air_unread(&self) -> bool {
+        self.air.told_off.is_some_and(|n| self.p.as_ref().is_some_and(|p| crate::api::live_read(p) < n))
+    }
+
+    /// The screen has been drawn: what a first X asked can be read now.
+    pub(super) fn air_drawn(&mut self) {
+        self.air.shown = self.air.ask.is_some();
+    }
+
+    /// The move on show, while the cut and the place are the ones it was shown for.
+    fn air_asked(&self) -> Option<&Found> {
+        let (f, t) = (self.air.ask.as_ref()?, self.t.as_ref()?);
+        let now = self.frame * t.frame_ticks();
+        let here = match &f.thing {
+            Thing::Clip(id) => t.tracks.iter().flat_map(|k| &k.clips).any(|c| &c.id == id && now >= c.at_ticks && now < c.end()),
+            Thing::Text(id) => self.picked_text.as_ref() == Some(id),
+        };
+        (here && t.revision_id == f.head && self.player.is_none() && self.back.is_none()).then_some(f)
+    }
+
+    /// `X`: show the agent's move on what is picked, else on the clip under the playhead, the top one first.
+    fn air_ask(&mut self) {
+        self.air_hold();
+        (self.player, self.back, self.preparing) = (None, None, None);
+        let (Some(p), Some(t)) = (self.p.clone(), self.t.clone()) else { return };
+        let now = self.frame * t.frame_ticks();
+        let things: Vec<Thing> = if let Some(id) = &self.picked_text {
+            vec![Thing::Text(id.clone())]
+        } else if let Some((_, _, c)) = self.picked_clip() {
+            vec![Thing::Clip(c.id.clone())]
+        } else {
+            t.tracks.iter().rev().filter(|k| k.kind == "video").flat_map(|k| &k.clips).filter(|c| now >= c.at_ticks && now < c.end()).map(|c| Thing::Clip(c.id.clone())).collect()
+        };
+        if things.is_empty() {
+            return self.fail("No clip under the playhead to reject");
+        }
+        let mut why = None;
+        for thing in things {
+            match reject::find(&p, &t, &thing) {
+                Ok(f) => {
+                    let clip = match &f.thing {
+                        Thing::Clip(id) => Some(id.clone()),
+                        Thing::Text(_) => t.clip_at(self.frame).and_then(|i| Some(t.video()?.clips.get(i)?.id.clone())),
+                    };
+                    self.air_move(clip, f.why.clone(), None);
+                    (self.air.ask, self.air.shown) = (Some(f), false);
+                    return self.msg.0.clear();
+                }
+                // The one on top is what they see: its answer counts.
+                Err(e) => why = why.or(Some(e)),
+            }
+        }
+        self.fail(format!("Nothing to reject here: {}", why.map_or(String::new(), |e| e.to_string())));
+    }
+
+    /// `X` again: that move goes, and the rest stays.
+    fn air_reject(&mut self) {
+        let (Some(p), Some(old), Some(f)) = (self.p.clone(), self.t.clone(), self.air.ask.take()) else { return };
+        match reject::reject(&p, &f) {
+            Ok((t, f)) => {
+                let at = same_picture(&old, &t, self.frame);
+                (self.picked, self.picked_text) = (None, None);
+                self.set_cut(t.clone());
+                self.agent_changed(&old);
+                self.frame = at.min(last_picture(&t));
+                self.air_room();
+                self.air_take(&p);
+                self.air.told_off = self.log.last().map(|e| e.seq);
+                let clip = t.clip_at(self.frame).and_then(|i| Some(t.video()?.clips.get(i)?.id.clone()));
+                self.air_move(clip, "rejected".into(), None);
+                self.say(format!("Rejected: {} {}{} · the rest stays · u brings it back", f.name, if f.out { "is out" } else { "is as it was" }, f.with));
             }
             Err(e) => self.fail(e),
         }
@@ -528,7 +630,7 @@ impl App {
                 Ok(said) => {
                     self.air.said = said;
                     let open = self.t.as_ref().is_some_and(|t| t.notes.iter().any(|n| n.state == "open"));
-                    if !self.air.held() && open {
+                    if !self.air.held() && (open || self.air_unread()) {
                         self.air_wake();
                     } else if !self.air.held() {
                         self.air.done = true;
@@ -561,6 +663,9 @@ impl App {
         let Some(tag) = &self.air.tag else { return still("") };
         if self.air.failed {
             return still("stopped · space tries again");
+        }
+        if let Some(f) = self.air_asked() {
+            return (name, String::new(), format!("{} · X again throws it out", f.why), false);
         }
         if self.air.held() {
             return still("paused · n leaves a note here · space goes on");
@@ -702,6 +807,29 @@ impl App {
         };
         put(&mut y, "", &brief, S::Bold, 2);
         y += 1;
+        if let Some(f) = self.air_asked() {
+            put(&mut y, "", &format!("Its move on {}", f.name), S::Accent, 2);
+            put(&mut y, "", &format!("“{}”", f.why), S::Plain, 3);
+            for w in f.what.split(", ") {
+                put(&mut y, "·", w, S::Plain, 2);
+            }
+            y += 1;
+            put(&mut y, "", if f.out { "Thrown out, it leaves the cut." } else { "Thrown out, it is as it was before." }, S::Plain, 2);
+            if !f.also.is_empty() {
+                put(&mut y, "", &format!("The same move changed {}: that goes back too.", f.also.join(", ")), S::Plain, 3);
+            }
+            if !f.with.is_empty() {
+                put(&mut y, "", f.with.trim_start_matches([' ', '·', ',']), S::Plain, 3);
+            }
+            if let Some(n) = &f.note {
+                put(&mut y, "", &format!("Your note “{n}” is open again."), S::Plain, 2);
+            }
+            put(&mut y, "", &match f.stay { 1 => "The other clip stays.".to_string(), n => format!("The other {n} clips stay.") }, S::Plain, 1);
+            y += 1;
+            put(&mut y, "", "X again throws it out", S::Accent, 1);
+            put(&mut y, "", "esc keeps it", S::Dim, 1);
+            return;
+        }
         if self.air.done && !self.air.said.is_empty() {
             put(&mut y, "✓", &self.air.said, S::Plain, 6);
             y += 1;
@@ -728,6 +856,7 @@ impl App {
             }
             match (&e.why, e.actor.as_str(), e.kind.as_str()) {
                 (Some(why), _, "edit") => put(&mut y, if e.note.is_some() { "◆" } else { "·" }, why, if e.seq == self.log.iter().rev().find(|x| x.why.is_some()).map_or(0, |x| x.seq) { S::Plain } else { S::Dim }, 2),
+                (_, "human", "edit") if reject::rejected(e).is_some() => put(&mut y, "☺", &format!("you rejected {}", e.detail.split(" · ").next().and_then(|d| d.split_once(": ")).map_or("one", |d| d.1)), S::Dim, 2),
                 (_, "human", "edit") if e.detail.starts_with("undid") => put(&mut y, "☺", "you took one back", S::Dim, 1),
                 (_, "human", "edit") => put(&mut y, "☺", "you cut by hand", S::Dim, 1),
                 _ => {}
@@ -744,14 +873,16 @@ impl App {
                 // A small pane has no row for the tag: its words are here.
                 let (name, note, say, _) = self.air_words();
                 (" ▮▮ Stop here  space ", true, [name + ":", note, say].iter().filter(|w| !w.is_empty()).cloned().collect::<Vec<_>>().join(" "))
+            } else if let Some(f) = self.air_asked() {
+                (" ▶ Go on      space  ", true, format!("X again throws out “{}” · {} · esc keeps it", f.why, f.what))
             } else if self.air.running() {
-                (" ▮▮ Stop here  space ", true, format!("U takes back its last move{locked}   ? keys · {}", s.brief))
+                (" ▮▮ Stop here  space ", true, format!("X rejects the move here · U its last one{locked}   ? keys · {}", s.brief))
             } else if self.air.held() {
-                (" ▶ Go on      space  ", true, format!("n note here · u undo · U its last move{locked}   ? keys · ctrl-e ends"))
+                (" ▶ Go on      space  ", true, format!("n note here · X rejects its move here · u undo{locked}   ? keys · ctrl-e ends"))
             } else if self.player.is_some() {
-                (" ▮▮ Pause      space ", false, format!("n note, then space: it goes on{locked}   ? keys · ctrl-e ends"))
+                (" ▮▮ Pause      space ", false, format!("n note or X reject, then space: it goes on{locked}   ? keys · ctrl-e ends"))
             } else {
-                (" ▶ Play       space  ", false, format!("n note, then space: it goes on{locked}   ? keys · ctrl-e ends"))
+                (" ▶ Play       space  ", false, format!("n note or X reject, then space: it goes on{locked}   ? keys · ctrl-e ends"))
             }
         })
     }
