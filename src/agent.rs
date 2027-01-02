@@ -468,6 +468,19 @@ mod tests {
         (p, f.into())
     }
 
+    /// A second start in the same project. Another test starting a program at the same moment can hold a copy of the
+    /// lock for an instant, so this waits for it, up to 3 s, and fails on anything else.
+    fn woken(p: &Project, brief: &str, kind: Kind, program: OsString) -> Agent {
+        let from = Instant::now();
+        loop {
+            match start_as(p, brief, kind, program.clone()) {
+                Ok(a) => return a,
+                Err(e) if e.to_string().contains("another window") && from.elapsed() < Duration::from_secs(3) => std::thread::sleep(Duration::from_millis(10)),
+                Err(e) => panic!("the second start failed: {e}"),
+            }
+        }
+    }
+
     fn end(a: &mut Agent) -> Result<String, String> {
         let from = Instant::now();
         loop {
@@ -493,7 +506,7 @@ mod tests {
         assert!(a.contains(&"--strict-mcp-config") && !after("--allowedTools").contains("export_files") && after("--allowedTools").split(',').all(|t| t.starts_with("mcp__tcpro__")));
         // Woken, it goes on in the same conversation.
         let id = after("--session-id").to_string();
-        end(&mut start_as(&p, line, Kind::Claude, claude).unwrap()).unwrap();
+        end(&mut woken(&p, line, Kind::Claude, claude)).unwrap();
         assert!(read("args").contains(&format!("--resume\n{id}")));
         assert!(begun(&p), "the project was not marked as begun");
         // Another test starting a program at the same moment can hold a copy of the lock for an instant.
@@ -598,7 +611,7 @@ mod tests {
             assert!(from.elapsed() < Duration::from_secs(5), "the conversation's name was not kept");
             std::thread::sleep(Duration::from_millis(10));
         }
-        end(&mut start_as(&p, line, Kind::Codex, codex).unwrap()).unwrap();
+        end(&mut woken(&p, line, Kind::Codex, codex)).unwrap();
         let again = read("args");
         assert!(again.starts_with("exec\nresume\nth-7\n") && !again.contains("--sandbox") && again.contains("sandbox_mode=\"read-only\"") && again.contains("--disable\nshell_tool") && read("said").starts_with("The person pressed play"));
     }
@@ -610,7 +623,7 @@ mod tests {
         // It never named a conversation, so the next press of play starts one and gives the rules again.
         let (p, codex) = stage_as(Kind::Codex, "codex-dies", "echo '{\"type\":\"error\",\"message\":\"not logged in\"}'; exit 1");
         assert_eq!(end(&mut start_as(&p, "x", Kind::Codex, codex.clone()).unwrap()), Err("not logged in".into()));
-        let _ = end(&mut start_as(&p, "x", Kind::Codex, codex).unwrap());
+        let _ = end(&mut woken(&p, "x", Kind::Codex, codex));
         let read = |f: &str| std::fs::read_to_string(p.dir.join(f)).unwrap();
         assert!(!read("args").contains("resume") && read("said").starts_with("You are a film editor"));
     }
@@ -635,7 +648,7 @@ mod tests {
         assert_eq!((servers["mcpServers"]["tcpro"]["env"]["TCPRO_AGENT"].as_str(), servers["mcpServers"]["tcpro"]["timeout"].as_u64()), (Some("pi"), Some(660)));
         // Woken, it goes on in the same conversation.
         let id = after("--session-id").to_string();
-        end(&mut start_as(&p, line, Kind::Pi, pi).unwrap()).unwrap();
+        end(&mut woken(&p, line, Kind::Pi, pi)).unwrap();
         assert!(read("args").contains(&format!("--session-id\n{id}")) && read("said").starts_with("The person pressed play"));
     }
 
