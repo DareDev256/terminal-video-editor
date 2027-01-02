@@ -74,8 +74,6 @@ pub struct Lock(#[allow(dead_code)] File);
 pub(crate) struct Step {
     /// the version before it
     pub was: String,
-    /// who put it there last: after undo and redo, whoever pressed redo
-    pub by: String,
     /// the event that made it
     pub first: Event,
 }
@@ -297,7 +295,7 @@ impl Project {
     #[allow(clippy::type_complexity)]
     pub fn steps_by(&self) -> (Vec<(String, String, String, String)>, Vec<(String, String)>) {
         let (undo, redo) = self.steps_in_force(&self.events());
-        (undo.into_iter().map(|s| (s.was, s.first.detail, s.first.kind, s.by)).collect(), redo.into_iter().map(|(rev, steps)| (rev, steps.into_iter().next().unwrap().first.detail)).collect())
+        (undo.into_iter().map(|s| (s.was, s.first.detail, s.first.kind, s.first.actor)).collect(), redo.into_iter().map(|(rev, steps)| (rev, steps.into_iter().next().unwrap().first.detail)).collect())
     }
     /// The changes that still stand, oldest first, each with the event that made it first, and those undone.
     pub(crate) fn steps_in_force(&self, events: &[Event]) -> (Vec<Step>, Vec<(String, Vec<Step>)>) {
@@ -318,12 +316,9 @@ impl Project {
                         redo.push((was, undo.split_off(i)));
                     } else if let Some((_, mut steps)) = e.detail.starts_with("redid ").then(|| redo.pop()).flatten() {
                         steps[0].was = was;
-                        for s in &mut steps {
-                            s.by.clone_from(&e.actor);
-                        }
                         undo.extend(steps);
                     } else {
-                        undo.push(Step { was, by: e.actor.clone(), first: e });
+                        undo.push(Step { was, first: e });
                         redo.clear();
                     }
                 }

@@ -8,7 +8,7 @@ use crate::edit::sound_of;
 use crate::model::{Clip, Text, Timeline, Track, TICKS};
 use crate::ops::{drop_broken_transitions, follows, fresh_id, lost_with, repack, settle, video_index};
 use crate::session::{content, shuffled, slid, stand, word_touched};
-use crate::store::{lost_transitions, Event, Project};
+use crate::store::{lost_transitions, Event, Project, Step};
 use anyhow::{bail, Result};
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::Value;
@@ -103,22 +103,8 @@ pub fn find(p: &Project, h: &Timeline, thing: &Thing) -> Result<Found> {
             later.push(order(&p.load(&l.was)?));
         }
         later.push(order(h));
-        // If they already threw out a later change to the same parts, the earlier one can go too.
-        let already_rejected = |b: &Clip, a: &Clip| -> Result<bool> {
-            for s in steps.iter().rev() {
-                if clip(&p.load(&s.was)?, &a.id).is_some_and(|(_, _, c)| c.hand) {
-                    continue;
-                }
-                let Some(rev) = rejected(&s.first) else { break };
-                let after = p.load(rev)?;
-                let Some(parent) = after.parent_revision_id.as_deref() else { break };
-                let before = p.load(parent)?;
-                let (Some((_, _, x)), Some((_, _, y))) = (clip(&before, &a.id), clip(&after, &a.id)) else { break };
-                return Ok(parts(b, a).into_iter().zip(parts(x, y)).all(|(want, had)| !want || had));
-            }
-            Ok(false)
-        };
-        let cut = without(h, &before, &after, thing, &ids, &later, &already_rejected)?;
+        let cut = without(h, &before, &after, thing, &ids, &later)?;
+        keep_locked(p, h, &cut, &before, &after, thing, steps)?;
         return told(h, before, after, thing, &ids, &s.first, cut);
     }
     bail!("the agent has not touched that one: it was there when the session began")
@@ -191,6 +177,143 @@ fn main(t: &Timeline) -> &[Clip] {
 
 fn clip<'a>(t: &'a Timeline, id: &str) -> Option<(&'a Track, usize, &'a Clip)> {
     t.tracks.iter().find_map(|k| k.clips.iter().position(|c| c.id == id).map(|i| (k, i, &k.clips[i])))
+}
+
+/// Compare the finished cut with the one the person actually locked.
+fn keep_locked(p: &Project, h: &Timeline, t: &Timeline, b: &Timeline, a: &Timeline, thing: &Thing, steps: &[Step]) -> Result<()> {
+    let picked = match thing {
+        Thing::Clip(id) => clip(h, id),
+        Thing::Text(_) => None,
+    };
+    let own = picked.filter(|(k, _, _)| k.kind == "video").map_or_else(Vec::new, |(_, _, c)| sound_of(h, c));
+    for (k, tr) in h.tracks.iter().enumerate() {
+        for (i, c) in tr.clips.iter().enumerate().filter(|(_, c)| c.hand) {
+            if matches!(thing, Thing::Clip(id) if id == &c.id) || own.contains(&(k, i)) {
+                continue;
+            }
+            if let Some((_, _, n)) = clip(t, &c.id) {
+                if n.hand && same_place(h, t, &c.id) {
+                    let (here, next) = (clip_parts(c)?, clip_parts(n)?);
+                    let changed = changed_parts(&here, &next);
+                    if changed.is_empty() {
+                        continue;
+                    }
+                    if let (Some((_, _, old)), Some((_, _, agent))) = (clip(b, &c.id), clip(a, &c.id)) {
+                        let (old, agent) = (clip_parts(old)?, clip_parts(agent)?);
+                        let exact = changed.iter().all(|key| here.get(*key) == agent.get(*key) && next.get(*key) == old.get(*key));
+                        if exact && locked_by_reject(p, &c.id, changed, steps)? {
+                            continue;
+                        }
+                    }
+                }
+            }
+            bail!("you changed {} by hand: rejecting this move would change that locked clip, so nothing was done", c.name);
+        }
+    }
+    Ok(())
+}
+
+/// Compare lane and order among surviving clips. A ripple can add or subtract picture duration
+/// ahead of a clip, and a connected clip can travel by that same amount.
+fn same_place(h: &Timeline, t: &Timeline, id: &str) -> bool {
+    let (Some((k, i, c)), Some((l, j, n))) = (clip(h, id), clip(t, id)) else { return false };
+    if !same_order(k, i, l, j) {
+        return false;
+    }
+    let (picture, next_picture) = (h.video(), t.video());
+    let main = picture.is_some_and(|v| v.id == k.id);
+    if main != next_picture.is_some_and(|v| v.id == l.id) {
+        return false;
+    }
+    if c.at_ticks == n.at_ticks {
+        return true;
+    }
+    if main {
+        return before_gap(k, i) == before_gap(l, j);
+    }
+    if !follows(k) || !follows(l) {
+        return false;
+    }
+    let (Some(v), Some(w)) = (picture, next_picture) else { return false };
+    let (anchor, offset) = place(h, c);
+    if let (Some(i), Some(j)) = (v.clips.iter().position(|x| x.id == anchor), w.clips.iter().position(|x| x.id == anchor)) {
+        return same_order(v, i, w, j) && before_gap(v, i) == before_gap(w, j)
+            && n.at_ticks == (w.clips[j].at_ticks + offset).max(0);
+    }
+    let end = |v: &Track| v.clips.last().map_or(0, Clip::end);
+    anchor.is_empty() && c.at_ticks >= end(v) && n.at_ticks == (c.at_ticks + end(w) - end(v)).max(0)
+}
+
+fn same_order(k: &Track, i: usize, l: &Track, j: usize) -> bool {
+    k.id == l.id && k.clips.iter().enumerate().all(|(before, c)| {
+        l.clips.iter().position(|x| x.id == c.id).is_none_or(|after| (before < i) == (after < j))
+    })
+}
+
+fn before_gap(k: &Track, i: usize) -> i64 {
+    k.clips[i].at_ticks - k.clips[..i].iter().map(|c| c.duration_ticks).sum::<i64>()
+}
+
+type Parts = serde_json::Map<String, Value>;
+
+fn clip_parts(c: &Clip) -> Result<Parts> {
+    let Value::Object(mut parts) = serde_json::to_value(c)? else { unreachable!("Clip serializes as an object") };
+    for key in ["at_ticks", "hand", "source_in_ticks", "duration_ticks"] {
+        parts.remove(key);
+    }
+    // Both ends are one trim. Rolling one end and then trimming the other still edits the same range.
+    parts.insert("trim".into(), serde_json::json!([c.source_in_ticks, c.duration_ticks]));
+    if let Some(Value::Object(mut effects)) = parts.remove("fx") {
+        effects.remove("look");
+        parts.extend(effects.into_iter().map(|(k, v)| (format!("fx.{k}"), v)));
+    }
+    // Fx omits a default look. Compare its actual values so changing tint does not also count as changing exposure.
+    let Value::Object(look) = serde_json::to_value(c.fx.look)? else { unreachable!("Look serializes as an object") };
+    parts.extend(look.into_iter().map(|(k, v)| (format!("look.{k}"), v)));
+    Ok(parts)
+}
+
+fn changed_parts<'a>(a: &'a Parts, b: &'a Parts) -> BTreeSet<&'a str> {
+    a.keys().chain(b.keys()).filter(|key| a.get(*key) != b.get(*key)).map(String::as_str).collect()
+}
+
+/// Walk back to the moment the lock appeared. Every change since then must be accounted for by
+/// rejects of later agent moves, with proof for each part this reject would restore.
+fn locked_by_reject(p: &Project, id: &str, mut needed: BTreeSet<&str>, steps: &[Step]) -> Result<bool> {
+    for (i, s) in steps.iter().enumerate().rev() {
+        let (before, after) = (p.load(&s.was)?, p.load(&s.first.revision)?);
+        let (Some((_, _, was)), Some((_, _, now))) = (clip(&before, id), clip(&after, id)) else { return Ok(false) };
+        if !now.hand || !same_place(&before, &after, id) {
+            return Ok(false);
+        }
+        let (was_parts, now_parts) = (clip_parts(was)?, clip_parts(now)?);
+        let changed = changed_parts(&was_parts, &now_parts);
+        if was.hand && changed.is_empty() {
+            continue;
+        }
+        let Some(rev) = rejected(&s.first) else { return Ok(false) };
+        if changed.is_empty() || !steps[..i].iter().any(|x| x.first.revision == rev && x.first.actor == "agent" && x.first.kind == "edit") {
+            return Ok(false);
+        }
+        let agent = p.load(rev)?;
+        let Some(parent) = agent.parent_revision_id.as_deref() else { return Ok(false) };
+        let old = p.load(parent)?;
+        let (Some((_, _, old)), Some((_, _, agent))) = (clip(&old, id), clip(&agent, id)) else { return Ok(false) };
+        let (old_parts, agent_parts) = (clip_parts(old)?, clip_parts(agent)?);
+        for key in changed {
+            if was_parts.get(key) != agent_parts.get(key) || now_parts.get(key) != old_parts.get(key) {
+                return Ok(false);
+            }
+            // A range change from swapping or retiming a source gives no permission to trim it.
+            if key != "trim" || (old.asset_id == agent.asset_id && old.fx.speed == agent.fx.speed) {
+                needed.remove(key);
+            }
+        }
+        if !was.hand {
+            return Ok(needed.is_empty());
+        }
+    }
+    Ok(false)
 }
 
 /// A place told from a clip of the main track, so that it holds while the cut around it changes.
@@ -275,10 +398,6 @@ fn core(c: &Clip) -> String {
     content(&c)
 }
 
-fn parts(b: &Clip, a: &Clip) -> [bool; 3] {
-    [core(b) != core(a), b.fx.look != a.fx.look, b.transition != a.transition]
-}
-
 /// A clip as it is now, less what the move from `b` to `a` did to it. None: that has been changed again since.
 fn less(b: &Clip, a: &Clip, h: &Clip, whatever: bool) -> Option<Clip> {
     let theirs = core(b) != core(a);
@@ -308,7 +427,7 @@ fn put_back(k: &mut Track, c: Clip) -> Result<()> {
 
 /// The cut `h` without the move from `b` to `a`.
 /// `later`: the order of the main track in each version from `a` to `h`.
-fn without(h: &Timeline, b: &Timeline, a: &Timeline, thing: &Thing, ids: &[String], later: &[Vec<String>], already_rejected: &dyn Fn(&Clip, &Clip) -> Result<bool>) -> Result<Timeline> {
+fn without(h: &Timeline, b: &Timeline, a: &Timeline, thing: &Thing, ids: &[String], later: &[Vec<String>]) -> Result<Timeline> {
     let (d, since) = (did(b, a), did(a, h));
     let (w, words_since) = (words(b, a), words(a, h));
     let first = video_index(h)?;
@@ -324,8 +443,7 @@ fn without(h: &Timeline, b: &Timeline, a: &Timeline, thing: &Thing, ids: &[Strin
         let on = match (now, clip(b, id)) {
             (Some(n), None) => since.changed.contains(id).then_some(n.hand),
             (Some(n), Some((_, _, c))) => {
-                let locked = n.hand && parts(c, was).contains(&true) && !already_rejected(c, was)?;
-                (locked || less(c, was, n, false).is_none() || (d.moved.contains(id) && since.moved.contains(id) && main(a).iter().all(|m| &m.id != id))).then_some(n.hand)
+                (less(c, was, n, false).is_none() || (d.moved.contains(id) && since.moved.contains(id) && main(a).iter().all(|m| &m.id != id))).then_some(n.hand)
             }
             (None, _) => None,
         };
@@ -527,8 +645,9 @@ fn without(h: &Timeline, b: &Timeline, a: &Timeline, thing: &Thing, ids: &[Strin
 
     let ft = t.frame_ticks();
     let last = (t.duration_ticks() - ft).max(0);
-    let picture = t.tracks.iter().find(|k| k.kind == "video");
-    for (n, was) in t.notes.iter_mut().zip(&h.notes) {
+    let mut notes = std::mem::take(&mut t.notes);
+    let picture = t.video();
+    for (n, was) in notes.iter_mut().zip(&h.notes) {
         // A note stays on its picture; where that is gone, it stays where it was, inside the cut.
         let (mut id, mut off) = stand(h, was.start_ticks);
         let then = |t: &Timeline| t.notes.iter().find(|o| o.id == n.id && o.body == n.body).map(|o| stand(t, o.start_ticks));
@@ -554,6 +673,7 @@ fn without(h: &Timeline, b: &Timeline, a: &Timeline, thing: &Thing, ids: &[Strin
             n.state = "open".into();
         }
     }
+    t.notes = notes;
     // What they put back is their choice: the agent leaves it alone. The neighbours stay free.
     match thing {
         Thing::Clip(_) => t.tracks.iter_mut().flat_map(|k| &mut k.clips).filter(|c| c.id == ids[0] || (ids.contains(&c.id) && d.changed.contains(&c.id))).for_each(|c| c.hand = true),

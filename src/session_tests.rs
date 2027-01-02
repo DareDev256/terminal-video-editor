@@ -758,6 +758,83 @@ fn a_rejected_roll_cannot_change_a_neighbour_locked_since() {
     assert!(ask(&p, "one").err().is_some_and(|e| e.to_string().contains("you changed two by hand")));
 }
 
+#[test]
+fn successive_rejects_can_free_a_neighbours_trim() {
+    let p = live("roll-after-two-rejects", true);
+    let original = shape(&p.head().unwrap());
+    edit(&p, "roll", json!([{"op": "roll", "clip": 1, "frames": 3}])).unwrap();
+    edit(&p, "trim", json!([{"op": "trim", "clip": 2, "edge": "end", "frames": -2}])).unwrap();
+    edit(&p, "darker", json!([{"op": "look", "clip": 2, "exposure": -0.5}])).unwrap();
+    throw(&p, "two");
+    throw(&p, "two");
+    assert_eq!(shape(&throw(&p, "one")), original);
+}
+
+#[test]
+fn rejecting_a_move_keeps_a_locked_music_clip_at_its_time() {
+    let p = live("music-move-locked", true);
+    agents(&p, "lay music", |t| {
+        t.tracks.push(music(t, 0));
+        let mut other = t.tracks[1].clips[0].clone();
+        (other.id, other.name, other.at_ticks) = ("other".into(), "other".into(), 48 * FT);
+        t.tracks[1].clips.push(other);
+        Ok("laid music".into())
+    });
+    agents(&p, "move both songs", |t| {
+        t.tracks[1].clips.iter_mut().for_each(|c| c.at_ticks += 4 * FT);
+        Ok("move both songs".into())
+    });
+    human(&p, |t| {
+        t.tracks[1].clips[1].hand = true;
+        Ok("locked other".into())
+    });
+    assert!(ask(&p, "song").err().is_some_and(|e| e.to_string().contains("you changed other by hand")));
+}
+
+#[test]
+fn rejecting_framing_does_not_free_a_neighbours_trim() {
+    let p = live("roll-lock-from-framing-reject", true);
+    edit(&p, "roll", json!([{"op": "roll", "clip": 1, "frames": 3}])).unwrap();
+    edit(&p, "framing", json!([{"op": "place", "clip": 2, "x": 0.25}])).unwrap();
+    let h = throw(&p, "two");
+    assert!(ask(&p, "one").err().is_some_and(|e| e.to_string().contains("you changed two by hand")));
+    assert_eq!(p.head_id().unwrap(), h.revision_id);
+}
+
+#[test]
+fn rejecting_tint_does_not_free_a_neighbours_exposure() {
+    let p = live("exposure-lock-from-tint-reject", true);
+    edit(&p, "darken two", json!([{"op": "look", "clip": 2, "exposure": -0.5}])).unwrap();
+    edit(&p, "balance both", json!([
+        {"op": "look", "clip": 1, "exposure": 0.5},
+        {"op": "look", "clip": 2, "exposure": 0.0}
+    ])).unwrap();
+    edit(&p, "tint two", json!([{"op": "look", "clip": 2, "tint": 0.5}])).unwrap();
+    throw(&p, "two");
+    assert!(ask(&p, "one").err().is_some_and(|e| e.to_string().contains("you changed two by hand")));
+}
+
+#[test]
+fn each_step_keeps_its_author_after_a_multi_step_redo() {
+    let p = live("redo-authors", true);
+    let before = p.head().unwrap();
+    edit(&p, "first trim", json!([{"op": "trim", "clip": 1, "edge": "end", "frames": -2}])).unwrap();
+    human(&p, |t| crate::ops::ripple(t, 0, -3));
+    let after = p.head().unwrap();
+    human(&p, |t| {
+        let id = before.revision_id.clone();
+        t.become_again(before);
+        Ok(format!("undid back to {id}"))
+    });
+    human(&p, |t| {
+        let id = after.revision_id.clone();
+        t.become_again(after);
+        Ok(format!("redid {id}"))
+    });
+    let steps = p.steps_by().0;
+    assert_eq!(steps.iter().rev().take(2).map(|s| s.3.as_str()).collect::<Vec<_>>(), ["human", "agent"]);
+}
+
 fn music(t: &Timeline, at: i64) -> Track {
     let c = Clip { id: "song".into(), name: "song".into(), asset_id: "song".into(), at_ticks: at, ..t.tracks[0].clips[0].clone() };
     Track { id: "a1".into(), kind: "audio".into(), role: "music".into(), locked: true, clips: vec![c] }
@@ -803,6 +880,24 @@ fn a_note_stays_on_the_picture_when_an_earlier_lane_closes() {
     note_on(&p, 25, "look here");
     let t = throw(&p, "song");
     assert_eq!(t.tracks.len(), 1);
+    assert_eq!(t.notes[0].start_ticks, 25 * FT);
+}
+
+#[test]
+fn notes_follow_the_same_first_video_track_as_edits() {
+    let p = live("note-first-video", true);
+    agents(&p, "video lane before picture", |t| {
+        let mut first = t.tracks[0].clone();
+        first.id = "v2".into();
+        first.role = "overlay".into();
+        first.clips.iter_mut().for_each(|c| c.id.push_str("-overlay"));
+        t.tracks.insert(0, first);
+        Ok("video lane before picture".into())
+    });
+    edit(&p, "trim first clip", json!([{"op": "trim", "clip": 1, "edge": "end", "frames": -4}])).unwrap();
+    note_on(&p, 21, "on the second clip of v2");
+    let t = throw(&p, "one-overlay");
+    assert_eq!(t.video().unwrap().id, "v2");
     assert_eq!(t.notes[0].start_ticks, 25 * FT);
 }
 
@@ -1234,6 +1329,109 @@ fn runs(part: u64) {
     assert!(done >= 4 * n as i64, "{done} rejected in {n} runs: too few to say anything");
 }
 fn session_hold(was: &Timeline, t: &mut Timeline) { crate::session::hold_notes(was, t) }
+
+#[test]
+fn random_live_history_preserves_locked_clips_on_reject() {
+    let try_reject = |p: &Project, id: &str, seed, step| {
+        let before = p.head().unwrap();
+        let own = before.tracks.iter().filter(|k| k.kind == "video").flat_map(|k| &k.clips)
+            .find(|c| c.id == id).map_or_else(Vec::new, |c| crate::edit::sound_of(&before, c));
+        let outcome = ask(p, id).and_then(|f| reject(p, &f));
+        let after = p.head().unwrap();
+        if outcome.is_err() {
+            assert_eq!(after.revision_id, before.revision_id, "seed {seed}, step {step}: refused {id}");
+        }
+        for (lane, tr) in before.tracks.iter().enumerate() {
+            for (i, c) in tr.clips.iter().enumerate().filter(|(_, c)| c.hand && c.id != id) {
+                if own.contains(&(lane, i)) {
+                    continue;
+                }
+                let now = after.tracks.iter().flat_map(|k| &k.clips).find(|n| n.id == c.id);
+                let at_zero = |c: &Clip| json!(Clip { at_ticks: 0, ..c.clone() });
+                assert_eq!(now.map(at_zero), Some(at_zero(c)), "seed {seed}, step {step}: rejecting {id} changed locked {}", c.id);
+            }
+        }
+        for tr in &after.tracks {
+            let mut spans: Vec<_> = tr.clips.iter().map(|c| (c.at_ticks, c.end())).collect();
+            spans.sort_unstable();
+            assert!(spans.windows(2).all(|w| w[0].1 <= w[1].0), "seed {seed}, step {step}: overlap in {}", tr.id);
+        }
+        outcome.is_ok()
+    };
+    let jump = |p: &Project, rev: &str, redo| {
+        let cut = p.load(rev).unwrap();
+        human(p, |t| {
+            t.become_again(cut);
+            Ok(if redo { format!("redid {rev}") } else { format!("undid back to {rev}") })
+        });
+    };
+    let mut accepted = 0;
+    for seed in [7_u64, 19, 43, 137, 919, 2027] {
+        let mut x = seed;
+        let mut pick = |n| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x as usize) % n
+        };
+        let p = live(&format!("lock-history-{seed}"), true);
+        human(&p, |t| {
+            t.assets.push(Asset { id: "talk".into(), has_audio: true, ..t.assets[0].clone() });
+            Ok("added footage".into())
+        });
+        // Exercise a reject that would re-trim a different, explicitly locked clip.
+        let left = pick(2);
+        let frames = 1 + pick(5);
+        edit(&p, "roll", json!([{"op": "roll", "clip": left + 1, "frames": frames}])).unwrap();
+        human(&p, |t| {
+            t.tracks[0].clips[left + 1].hand = true;
+            Ok("locked the far side".into())
+        });
+        let base = p.steps().0.len();
+        for _ in 0..2 + pick(3) {
+            add(&p, "talk", (50 + pick(100)) as i64).unwrap();
+        }
+        let past = p.steps().0[base].0.clone();
+        jump(&p, &past, false);
+        let future = p.steps().1.last().unwrap().0.clone();
+        jump(&p, &future, true);
+        try_reject(&p, ["one", "two"][left], seed, 0);
+
+        for step in 1..=28 {
+            let head = p.head().unwrap();
+            let clips = &head.video().unwrap().clips;
+            let i = pick(clips.len());
+            match pick(9) {
+                0 => { let _ = add(&p, "talk", (50 + pick(100)) as i64); }
+                1 => { let _ = edit(&p, "trim", json!([{"op": "trim", "clip": i + 1, "edge": "end", "frames": -2}])); }
+                2 => { let _ = edit(&p, "move", json!([{"op": "move", "clip": i + 1, "to": 1 + pick(clips.len())}])); }
+                3 => human(&p, |t| crate::edit::trim_edge(t, i, false, -1)),
+                4 => human(&p, |t| {
+                    t.tracks[0].clips[i].hand = true;
+                    Ok("locked a clip".into())
+                }),
+                5 => {
+                    let steps = p.steps().0;
+                    let count = steps.len() - base;
+                    if count >= 2 {
+                        jump(&p, &steps[steps.len() - 2 - pick(count - 1)].0, false);
+                    }
+                }
+                6 => {
+                    if let Some((rev, _)) = p.steps().1.last() {
+                        jump(&p, rev, true);
+                    }
+                }
+                _ => {
+                    let all: Vec<_> = head.tracks.iter().flat_map(|k| &k.clips).collect();
+                    accepted += usize::from(try_reject(&p, &all[pick(all.len())].id, seed, step));
+                }
+            }
+        }
+    }
+    assert!(accepted >= 6, "only {accepted} random rejects were accepted");
+}
+
 #[test]
 fn long_runs_lose_nothing_1() { runs(0) }
 #[test]

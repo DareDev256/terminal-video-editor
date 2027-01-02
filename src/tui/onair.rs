@@ -450,7 +450,10 @@ impl App {
         let (f, t) = (self.air.ask.as_ref()?, self.t.as_ref()?);
         let now = self.frame * t.frame_ticks();
         let here = match &f.thing {
-            Thing::Clip(id) => self.picked_clip().is_some_and(|(_, _, c)| &c.id == id) || t.tracks.iter().flat_map(|k| &k.clips).any(|c| &c.id == id && now >= c.at_ticks && now < c.end()),
+            Thing::Clip(id) => match self.picked_clip() {
+                Some((_, _, c)) => &c.id == id,
+                None => t.tracks.iter().flat_map(|k| &k.clips).any(|c| &c.id == id && now >= c.at_ticks && now < c.end()),
+            },
             Thing::Text(id) => self.picked_text.as_ref() == Some(id),
         };
         (here && t.revision_id == f.head && self.player.is_none() && self.back.is_none()).then_some(f)
@@ -1072,6 +1075,28 @@ mod tests {
         let x = KeyEvent::new(KeyCode::Char('X'), KeyModifiers::SHIFT);
         assert!(a.air_gate(&x));
         assert_eq!(a.air_asked().map(|f| &f.thing), Some(&Thing::Clip("setup".into())));
+    }
+
+    #[test]
+    fn picking_another_clip_clears_the_playheads_reject() {
+        let mut a = rejecting_app("picked-over-playhead-reject");
+        let x = KeyEvent::new(KeyCode::Char('X'), KeyModifiers::SHIFT);
+        assert!(a.air_gate(&x));
+        a.air_drawn();
+        assert!(a.air_asked().is_some());
+        a.picked = Some(("v1".into(), 1));
+        assert!(a.air_asked().is_none());
+    }
+
+    #[test]
+    fn live_help_explains_which_clip_x_targets() {
+        let mut a = rejecting_app("live-help-target");
+        a.view = View::Cut;
+        let mut canvas = Canvas::new(320, 60);
+        a.text_help(&mut canvas);
+        let mut out = vec![];
+        canvas.flush(&mut out, None).unwrap();
+        assert!(String::from_utf8(out).unwrap().contains("on the picked clip or the clip under the playhead"));
     }
 
     #[test]
