@@ -1771,6 +1771,76 @@ fn independently_locked_own_sound_protects_the_sound_from_picture_reject() {
 }
 
 #[test]
+fn a_sound_the_person_laid_under_a_picture_stays_when_the_picture_is_rejected() {
+    let p = live("reject-own-sound-added", true);
+    add(&p, "a", 100).unwrap();
+    let picture = ids(&p)[3].clone();
+    human(&p, |t| {
+        t.assets.iter_mut().find(|a| a.id == "a").unwrap().has_audio = true;
+        let c = t.tracks[0].clips[3].clone();
+        t.tracks.push(Track { id: "a1".into(), kind: "audio".into(), role: "sound".into(), locked: false, clips: vec![Clip { id: "laid".into(), hand: true, ..c }] });
+        Ok("laid its sound under it".into())
+    });
+    let h = p.head().unwrap();
+    assert_eq!(crate::edit::sound_of(&h, &h.video().unwrap().clips[3]).len(), 1, "it has to count as the picture's own");
+    assert!(!h.video().unwrap().clips[3].hand);
+    let err = ask(&p, &picture).and_then(|f| reject(&p, &f)).err().expect("the sound they laid must stay");
+    assert!(err.to_string().contains("locked sound"), "{err}");
+    assert_eq!(p.head_id().unwrap(), h.revision_id);
+}
+
+/// A sound locked before the move: the agent cannot touch it, and a reject of what it did to the picture leaves it too.
+#[test]
+fn a_sound_locked_before_the_move_is_never_changed_by_a_reject() {
+    let (mut landed, mut refused, mut thrown) = (0, 0, 0);
+    let ops = [
+        json!({"op": "trim", "clip": 2, "edge": "end", "frames": -4}), json!({"op": "trim", "clip": 2, "edge": "start", "frames": 4}),
+        json!({"op": "trim", "clip": 1, "edge": "end", "frames": -4}), json!({"op": "roll", "clip": 1, "frames": 3}), json!({"op": "roll", "clip": 2, "frames": 3}),
+        json!({"op": "speed", "clip": 2, "speed": 2.0}), json!({"op": "look", "clip": 2, "exposure": -0.5}), json!({"op": "move", "clip": 2, "to": 3}),
+        json!({"op": "move", "clip": 1, "to": 2}), json!({"op": "delete", "clip": 2}), json!({"op": "delete", "clip": 1}), json!({"op": "blade", "frame": 33}),
+        json!({"op": "insert_range", "asset": "a", "in": 36, "out": 48, "frame": 24}), json!({"op": "transition", "clip": 2, "kind": "dissolve", "frames": 8}),
+    ];
+    for (n, op) in ops.iter().enumerate() {
+        for after in [None, Some(json!({"op": "look", "clip": 2, "exposure": -0.5})), Some(json!({"op": "trim", "clip": 1, "edge": "end", "frames": -2}))] {
+            let p = live(&format!("reject-sound-locked-first-{n}-{}", after.as_ref().map_or("none".into(), |a| a["op"].to_string().replace('"', ""))), true);
+            human(&p, |t| {
+                t.assets.iter_mut().find(|a| a.id == "b").unwrap().has_audio = true;
+                let c = t.tracks[0].clips[1].clone();
+                t.tracks.push(Track { id: "a1".into(), kind: "audio".into(), role: "sound".into(), locked: false, clips: vec![Clip { id: "mine".into(), hand: true, ..c }] });
+                Ok("locked the sound".into())
+            });
+            let sound = |t: &Timeline| t.tracks.iter().flat_map(|k| &k.clips).find(|c| c.id == "mine").map(|c| {
+                let off = t.video().unwrap().clips.iter().find(|v| v.id == "two").map(|v| c.at_ticks - v.at_ticks);
+                (serde_json::to_string(&Clip { at_ticks: 0, ..c.clone() }).unwrap(), off)
+            });
+            let was = sound(&p.head().unwrap()).unwrap();
+            if edit(&p, "a move", json!([op])).is_err() {
+                refused += 1;
+                continue;
+            }
+            landed += 1;
+            if let Some(a) = &after {
+                let _ = edit(&p, "another", json!([a]));
+            }
+            for id in ids(&p) {
+                let h = p.head().unwrap();
+                match ask(&p, &id).and_then(|f| reject(&p, &f)) {
+                    Ok((t, _)) => {
+                        thrown += 1;
+                        let now = sound(&t).unwrap_or_else(|| panic!("{op} then {after:?}, {id} rejected: the locked sound is gone"));
+                        assert_eq!(now.0, was.0, "{op} then {after:?}, {id} rejected");
+                        assert!(now.1 == was.1 || now.1 == sound(&h).unwrap().1, "{op} then {after:?}, {id} rejected: {now:?}");
+                    }
+                    Err(_) => assert_eq!(p.head_id().unwrap(), h.revision_id),
+                }
+            }
+        }
+    }
+    println!("landed {landed}, refused {refused}, thrown out {thrown}");
+    assert!(landed > 10 && refused > 3 && thrown > 10, "landed {landed}, refused {refused}, thrown out {thrown}");
+}
+
+#[test]
 fn a_locked_rider_on_a_replaced_split_with_a_reused_id_refuses_safely() {
     let p = live("reject-reused-split-id", true);
     agents(&p, "replace the front of two", |t| {
