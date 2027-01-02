@@ -185,6 +185,7 @@ fn harmless(layout: keys::Layout, k: &KeyEvent) -> bool {
 fn named(who: &str) -> &'static str {
     match who {
         "codex" => "Codex",
+        "pi" => "pi",
         "gemini" => "Gemini",
         "claude" => "Claude",
         _ => "Agent",
@@ -223,7 +224,7 @@ impl App {
         }
         (self.unsent, self.deadline) = (None, None);
         self.air.mine = agent::enlisted(&p) && agent::free(&p);
-        self.air.who = if self.air.mine { "claude".into() } else { self.log.iter().rev().find(|e| e.actor == "agent").and_then(|e| e.who.clone()).unwrap_or_else(|| "agent".into()) };
+        self.air.who = if self.air.mine { agent::kind(&p).name().into() } else { self.log.iter().rev().find(|e| e.actor == "agent").and_then(|e| e.who.clone()).unwrap_or_else(|| "agent".into()) };
         self.air.tag = Some(Tag { clip: None, why: String::new(), note: None, from: 0.0, since: Instant::now() });
         self.air_room();
         if self.air.mine {
@@ -789,6 +790,7 @@ fn brand(who: &str) -> [u8; 4] {
     match who {
         "claude" => [204, 98, 64, 255],
         "codex" => [38, 132, 120, 255],
+        "pi" => [196, 64, 148, 255],
         "gemini" => [66, 104, 214, 255],
         _ => [120, 84, 200, 255],
     }

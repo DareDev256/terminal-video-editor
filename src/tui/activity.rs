@@ -13,11 +13,13 @@ pub fn mark(who: &str, ascii: bool) -> (&'static str, S) {
     match (who, ascii) {
         ("claude", false) => (" ✻ ", S::Brand(0)),
         ("codex", false) => (" ⬡ ", S::Brand(1)),
+        ("pi", false) => (" π ", S::Brand(3)),
         ("gemini", false) => (" ✦ ", S::Brand(2)),
         ("agent", false) => (" ◆ ", S::Brand(3)),
         ("you", false) => (" ☺ ", S::Brand(4)),
         ("claude", true) => (" C ", S::Brand(0)),
         ("codex", true) => (" X ", S::Brand(1)),
+        ("pi", true) => (" P ", S::Brand(3)),
         ("gemini", true) => (" G ", S::Brand(2)),
         ("agent", true) => (" A ", S::Brand(3)),
         (_, _) => (" Y ", S::Brand(4)),

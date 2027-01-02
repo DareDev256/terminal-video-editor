@@ -4,7 +4,7 @@
 What is recorded is the program's own output, drawn by this script (text and in-band pictures). It is not a recording of
 a real terminal window, and it has no sound. Pictures come through shared memory, as in Rex.
 usage: live-check.py BINARY OUT.mp4 COLSxROWS PROJECT 'step' ... -- program args
-steps: until:EXPR (over clips, seconds, held, notes, moves, ev, head, over; 400 s at most)   wait:SECONDS   key:NAME or key:x
+steps: until:EXPR (over clips, seconds, held, notes, moves, ev, head, over, ends; 400 s at most)   wait:SECONDS   key:NAME or key:x
        text:WORDS   shot:NAME (a PNG beside OUT)   sh:COMMAND   check:EXPR (the run fails when it is false)
 """
 import base64, codecs, ctypes, fcntl, io, json, mmap, os, pty, re, select, struct, subprocess, sys, termios, time
@@ -233,8 +233,11 @@ def state():
     held = False
     for e in ev:
         held = {"live_hold": True, "live_play": False}.get(e["kind"], held)
+    # The line each agent ends a turn with: Claude Code, Codex, pi.
+    said = open(f"{project}/.vs/live-agent.log").read() if os.path.exists(f"{project}/.vs/live-agent.log") else ""
+    ends = sum(said.count(k) for k in ('"type":"result"', '"type":"turn.completed"', '"type":"turn.failed"', '"type":"agent_end"'))
     return {"ev": ev, "head": head, "clips": len(main), "main": main, "held": held, "notes": [n for n in head.get("notes", []) if n["state"] == "open"],
-            "moves": [e for e in ev if e["actor"] == "agent" and e.get("why")], "over": '"type":"result"' in open(f"{project}/.vs/live-agent.log").read() if os.path.exists(f"{project}/.vs/live-agent.log") else False,
+            "moves": [e for e in ev if e["actor"] == "agent" and e.get("why")], "ends": ends, "over": ends > 0,
             "seconds": max([c["at_ticks"] + c["duration_ticks"] for c in main], default=0) / 240000}
 
 

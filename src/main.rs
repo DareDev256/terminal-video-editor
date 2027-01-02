@@ -43,7 +43,8 @@ const HELP: &str = "tcpro: terminal video editor for coding agents
   tcpro                          here: the project of this folder, or of the videos in it; else the gallery
   tcpro FOLDER or VIDEO          cut that footage: its project opens, or is made beside it (never inside)
   tcpro live SOURCE LINE         an agent cuts while you watch: space stops it, n leaves a note, space goes on
-      LINE says what it should be. SOURCE is only read. [--keep] start from the cut as it is [--into DIR] [--no-agent] one is already running
+      LINE says what it should be. SOURCE is only read. [--keep] start from the cut as it is [--into DIR]
+      [--agent claude|codex|pi] who cuts (claude; or TCPRO_LIVE_AGENT) [--no-agent] one of your own is already running
   tcpro live hold|play|end DIR   the same from a script
   tcpro gallery                  your projects
   tcpro open DIR [--small]       the same as tcpro DIR
@@ -209,6 +210,7 @@ fn run() -> Result<()> {
         }
         "live" => {
             let (keep, alone, small) = (a.flag("--keep"), a.flag("--no-agent"), a.flag("--small"));
+            let asked = a.opt("--agent")?;
             let into = a.opt("--into")?.map(std::path::absolute).transpose()?;
             let first = a.0.first().cloned().unwrap_or_default();
             if let ("hold" | "play" | "end", 2) = (first.as_str(), a.0.len()) {
@@ -226,6 +228,8 @@ fn run() -> Result<()> {
             if a.0.len() == 1 && into.is_none() && Project::open(&first).is_ok_and(|p| session::of(&p.events()).is_some()) {
                 return edit(Path::new(&first), small);
             }
+            // Said wrong, it is told before anything is copied. Not asked of a session that is there already.
+            let who = if alone { None } else { Some(agent::chosen(asked.as_deref())?) };
             let source = match first.as_str() {
                 "" if screen => {
                     println!("\n  Watch it being cut.\n");
@@ -240,8 +244,8 @@ fn run() -> Result<()> {
             }
             let p = session::start(&source, &brief, keep, into.as_deref())?;
             store::register(&p.dir)?;
-            if !alone {
-                agent::enlist(&p)?;
+            if let Some(who) = who {
+                agent::enlist(&p, who)?;
             }
             if !screen {
                 print(serde_json::json!({"project": p.dir, "brief": brief, "open_command": format!("tcpro open {:?}", p.dir)}));

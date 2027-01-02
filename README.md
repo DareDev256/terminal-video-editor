@@ -38,7 +38,7 @@ No footage at hand? These are the fourteen shots and the music of the picture ab
     curl -LO https://github.com/DareDev256/terminal-video-editor/releases/latest/download/sintel-sample.zip && unzip sintel-sample.zip
     tcpro live sintel-sample "15-second trailer, build from quiet to the dragon, cut on the beat"
 
-The source is a folder of footage, one video, or a tcpro project. tcpro makes a copy, opens the editor and starts [Claude Code](https://claude.com/claude-code) beside it, with tcpro's tools and no others. `claude` has to be installed and logged in, and it uses your own plan or key.
+The source is a folder of footage, one video, or a tcpro project. tcpro makes a copy, opens the editor and starts an agent beside it, with tcpro's tools and no others: [Claude Code](https://claude.com/claude-code) unless you say `--agent codex` or `--agent pi` (or set `TCPRO_LIVE_AGENT`). The one you pick has to be installed and logged in, and it uses your own plan or key.
 
 | key | in a live session |
 |---|---|
@@ -49,9 +49,15 @@ The source is a folder of footage, one video, or a tcpro project. tcpro makes a 
 
 What you cut by hand is locked against the agent, unless you leave a note on it. The project itself refuses the edit; it does not rely on the agent behaving. The footage and the original project are only read.
 
+When the brief speaks of beats or music, the agent hears the music first and gives each clip the length that lands its cut on a beat.
+
+Each agent is started without its own tools. Claude Code gets no built-in tools and none of your settings. Codex runs without its shell, apps, plugins and web search, in its read-only sandbox, and without your config file. pi runs without its built-in tools, extensions and skills, and your other MCP servers are switched off for the session.
+
 What it costs: in our own run on 2026-12-27 a 30-second cut of 26 clips took Claude 216 seconds and US$1.65 by its own count (Opus, low effort). The agent is shown stills of your footage, and those go to the model's provider.
 
-`TCPRO_LIVE_MODEL` and `TCPRO_LIVE_EFFORT` choose the model and how long it thinks (`opus`, `low`). `--no-agent` leaves the cutting to an agent of your own over MCP.
+The same 15-second brief on the sample footage, run on 2027-01-02 with one pause and one note in the middle, 13 clips each: Codex (CLI 0.180.0, its default model) had the first clip down 26 seconds after the session opened and the cut standing after about 100; pi (1.11.0, an OpenAI model) 16 seconds and about 150. Both ran on a plan, so there is no dollar count. A note left after each had finished was settled in the same conversation, in about 25 and 45 seconds.
+
+`TCPRO_LIVE_MODEL` and `TCPRO_LIVE_EFFORT` choose the model and how long it thinks. Claude Code starts on `opus`, `low`; Codex and pi use their own defaults unless you set these. `--no-agent` leaves the cutting to an agent of your own over MCP.
 
 ## Cut it yourself
 
@@ -78,15 +84,15 @@ tcpro makes one project folder beside the footage and never writes into the foot
 
 | agent | add it with | checked |
 |---|---|---|
-| Claude Code | `claude mcp add tcpro -- tcpro mcp` | cuts the live sessions; 2026-12-27 |
-| Codex | `codex mcp add tcpro -- tcpro mcp` | the CLI (0.180.0) read a cut and ran the checks, 2026-12-31; the app not opened yet |
-| pi, Pi Roam | `pi mcp add tcpro -- tcpro mcp` | pi connected and listed all 19 tools, 2026-12-31; Roam not opened yet |
+| Claude Code | `claude mcp add tcpro -- tcpro mcp` | cuts the live sessions (`tcpro live`); 2026-12-27 |
+| Codex | `codex mcp add tcpro -- tcpro mcp` | cuts the live sessions (`tcpro live --agent codex`), CLI 0.180.0, 2027-01-02; the app not opened yet |
+| pi, Pi Roam | `pi mcp add tcpro -- tcpro mcp` | cuts the live sessions (`tcpro live --agent pi`), pi 1.11.0, 2027-01-02; Roam not opened yet |
 | Claude Desktop | `"tcpro": {"command": "/full/path/to/tcpro", "args": ["mcp"]}` under `mcpServers` in its config file | not run in the app yet |
 | ChatGPT app | it takes servers at a web address only, and tcpro does not serve one yet | no |
 
 The agent proposes a cut, you compare it with yours (`v`) and take all of it, one shot, or nothing. A proposal never changes the cut on your screen until you take it. The agent gets your notes with their frames, and can look at both sides of every cut before it shows you.
 
-`tcpro live` starts Claude Code by itself. With `--no-agent` it opens the session and leaves the cutting to whichever of these you run.
+`tcpro live` starts Claude Code, Codex or pi by itself (`--agent`). With `--no-agent` it opens the session and leaves the cutting to whichever of these you run.
 
 ## Films made of code
 
@@ -125,7 +131,7 @@ tcpro asks the terminal for the kitty graphics protocol when it starts.
 
 ## Not there yet
 
-Linux and Windows. A web address for the MCP server (the ChatGPT app needs one). A live session started by an agent other than Claude Code. Animated titles, fonts and colours for text. Plugins. Sound mixing beyond level and fades.
+Linux and Windows. A web address for the MCP server (the ChatGPT app needs one). A live session started by Gemini or any other agent (today: Claude Code, Codex, pi). Rejecting any one of the agent's moves, not only the last. Animated titles, fonts and colours for text. Plugins. Sound mixing beyond level and fades.
 
 ## Develop
 
