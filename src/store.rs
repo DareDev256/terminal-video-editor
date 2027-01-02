@@ -297,11 +297,13 @@ impl Project {
     #[allow(clippy::type_complexity)]
     pub fn steps_by(&self) -> (Vec<(String, String, String, String)>, Vec<(String, String)>) {
         let (undo, redo) = self.steps_in_force(&self.events());
-        (undo.into_iter().map(|s| (s.was, s.first.detail, s.first.kind, s.by)).collect(), redo.into_iter().map(|s| (s.0, s.1.detail)).collect())
+        (undo.into_iter().map(|s| (s.was, s.first.detail, s.first.kind, s.by)).collect(), redo.into_iter().map(|(rev, steps)| (rev, steps.into_iter().next().unwrap().first.detail)).collect())
     }
     /// The changes that still stand, oldest first, each with the event that made it first, and those undone.
-    pub(crate) fn steps_in_force(&self, events: &[Event]) -> (Vec<Step>, Vec<(String, Event)>) {
-        let (mut undo, mut redo, mut cur): (Vec<Step>, Vec<(String, Event)>, String) = (vec![], vec![], String::new());
+    pub(crate) fn steps_in_force(&self, events: &[Event]) -> (Vec<Step>, Vec<(String, Vec<Step>)>) {
+        let mut undo: Vec<Step> = vec![];
+        let mut redo = vec![];
+        let mut cur = String::new();
         for e in events.iter().cloned() {
             match e.kind.as_str() {
                 "created" => cur = e.revision,
@@ -313,11 +315,13 @@ impl Project {
                     let was = std::mem::replace(&mut cur, e.revision.clone());
                     let back = e.detail.strip_prefix("undid back to ").and_then(|r| undo.iter().rposition(|u| u.was == r));
                     if let Some(i) = back {
-                        let first = undo.swap_remove(i).first;
-                        undo.truncate(i);
-                        redo.push((was, first));
-                    } else if let Some((_, first)) = e.detail.starts_with("redid ").then(|| redo.pop()).flatten() {
-                        undo.push(Step { was, by: e.actor, first });
+                        redo.push((was, undo.split_off(i)));
+                    } else if let Some((_, mut steps)) = e.detail.starts_with("redid ").then(|| redo.pop()).flatten() {
+                        steps[0].was = was;
+                        for s in &mut steps {
+                            s.by.clone_from(&e.actor);
+                        }
+                        undo.extend(steps);
                     } else {
                         undo.push(Step { was, by: e.actor.clone(), first: e });
                         redo.clear();

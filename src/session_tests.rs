@@ -710,6 +710,143 @@ fn a_second_press_on_another_cut_than_the_one_shown_does_nothing() {
 }
 
 #[test]
+fn all_moves_restored_by_redo_are_in_force() {
+    let p = live("redo-many", true);
+    let before = p.head().unwrap();
+    edit(&p, "first trim", json!([{"op": "trim", "clip": 1, "edge": "end", "frames": -2}])).unwrap();
+    human(&p, |t| crate::ops::ripple(t, 0, -3));
+    let after = p.head().unwrap();
+    human(&p, |t| { let id = before.revision_id.clone(); t.become_again(before); Ok(format!("undid back to {id}")) });
+    human(&p, |t| { let id = after.revision_id.clone(); t.become_again(after); Ok(format!("redid {id}")) });
+    assert!(ask(&p, "one").err().is_some_and(|e| e.to_string().contains("you changed it last")));
+}
+
+#[test]
+fn replay_keeps_the_later_return_to_the_main_track() {
+    let p = live("back-to-main", true);
+    agents(&p, "put one above", |t| {
+        let c = t.tracks[0].clips.remove(0);
+        t.tracks[0].clips[0].name = "new name".into();
+        t.tracks.push(Track { id: "v2".into(), clips: vec![c], ..t.tracks[0].clone() });
+        Ok("one above".into())
+    });
+    agents(&p, "put one after two", |t| {
+        let mut c = t.tracks.pop().unwrap().clips.remove(0);
+        c.at_ticks = 24 * FT;
+        t.tracks[0].clips[0].at_ticks = 0;
+        t.tracks[0].clips.insert(1, c);
+        Ok("one after two".into())
+    });
+    let t = throw(&p, "two");
+    assert_eq!(t.video().unwrap().clips.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["two", "one", "three"]);
+}
+
+#[test]
+fn a_rejected_roll_cannot_change_a_neighbour_locked_since() {
+    let p = live("roll-locked-since", true);
+    edit(&p, "roll", json!([{"op": "roll", "clip": 1, "frames": 3}])).unwrap();
+    human(&p, |t| {
+        t.tracks[0].clips[1].hand = true;
+        Ok("locked two".into())
+    });
+    assert!(ask(&p, "one").err().is_some_and(|e| e.to_string().contains("you changed two by hand")));
+
+    let p = live("roll-lock-from-colour-reject", true);
+    edit(&p, "roll", json!([{"op": "roll", "clip": 1, "frames": 3}])).unwrap();
+    edit(&p, "darker", json!([{"op": "look", "clip": 2, "exposure": -0.5}])).unwrap();
+    throw(&p, "two");
+    assert!(ask(&p, "one").err().is_some_and(|e| e.to_string().contains("you changed two by hand")));
+}
+
+fn music(t: &Timeline, at: i64) -> Track {
+    let c = Clip { id: "song".into(), name: "song".into(), asset_id: "song".into(), at_ticks: at, ..t.tracks[0].clips[0].clone() };
+    Track { id: "a1".into(), kind: "audio".into(), role: "music".into(), locked: true, clips: vec![c] }
+}
+
+#[test]
+fn a_ripple_is_not_a_move_on_music_that_stood_still() {
+    let p = live("ripple-and-music", true);
+    agents(&p, "music", |t| {
+        t.tracks.push(music(t, 24 * FT));
+        Ok("music".into())
+    });
+    edit(&p, "trim", json!([{"op": "trim", "clip": 1, "edge": "end", "frames": -5}])).unwrap();
+    assert_eq!(ask(&p, "song").unwrap().why, "music");
+}
+
+#[test]
+fn a_rejected_trim_cannot_restore_music_over_a_new_clip() {
+    let p = live("no-music-overlap", true);
+    agents(&p, "music", |t| {
+        t.tracks.push(music(t, 0));
+        Ok("music".into())
+    });
+    agents(&p, "shorter music", |t| {
+        t.tracks[1].clips[0].duration_ticks = 16 * FT;
+        Ok("shorter music".into())
+    });
+    agents(&p, "another song", |t| {
+        let clips = &mut t.tracks[1].clips;
+        clips.push(Clip { id: "song2".into(), at_ticks: 16 * FT, ..clips[0].clone() });
+        Ok("another song".into())
+    });
+    assert!(ask(&p, "song").err().is_some_and(|e| e.to_string().contains("make room there first")));
+}
+
+#[test]
+fn a_note_stays_on_the_picture_when_an_earlier_lane_closes() {
+    let p = live("note-after-lane-closes", true);
+    agents(&p, "music before picture", |t| {
+        t.tracks.insert(0, music(t, 0));
+        Ok("music before picture".into())
+    });
+    note_on(&p, 25, "look here");
+    let t = throw(&p, "song");
+    assert_eq!(t.tracks.len(), 1);
+    assert_eq!(t.notes[0].start_ticks, 25 * FT);
+}
+
+#[test]
+fn restored_own_sound_is_locked_under_its_new_name() {
+    let p = live("sound-name-reused", true);
+    human(&p, |t| {
+        t.assets.push(Asset { id: "talk".into(), has_audio: true, ..t.assets[0].clone() });
+        Ok("footage".into())
+    });
+    add(&p, "talk", 100).unwrap();
+    let picture = ids(&p)[3].clone();
+    let b = p.head().unwrap();
+    let sound = b.tracks.iter().flat_map(|k| &k.clips).find(|c| c.asset_id == "talk" && c.id != picture).unwrap();
+    agents(&p, "quiet", |t| { t.tracks.iter_mut().for_each(|k| k.clips.retain(|c| c.id != sound.id)); Ok("sound out".into()) });
+    add(&p, "b", 100).unwrap();
+    assert_eq!(ids(&p)[4], sound.id);
+    let t = throw(&p, &picture);
+    let restored = t.tracks.iter().filter(|k| k.kind == "audio").flat_map(|k| &k.clips).find(|c| c.asset_id == "talk").unwrap();
+    assert_ne!(restored.id, sound.id);
+    assert_eq!((restored.hand, t.video().unwrap().clips[4].hand), (true, false));
+}
+
+#[test]
+fn an_identical_slow_shot_cannot_be_put_back_after_rejection() {
+    let p = live("again-slow", true);
+    let slow = json!([
+        {"op": "append_range", "asset": "b", "in": 100, "out": 124},
+        {"op": "speed", "clip": 4, "speed": 0.5}
+    ]);
+    edit(&p, "slow shot", slow.clone()).unwrap();
+    throw(&p, &ids(&p)[3]);
+    assert!(no(edit(&p, "same slow shot", slow)).contains("rejected this move"));
+}
+
+#[test]
+fn an_edit_starting_with_rejected_is_not_a_rejection() {
+    let p = live("rejected-prefix", true);
+    human(&p, |_| Ok("rejectedfoo: bar".into()));
+    let last = p.events().pop().unwrap();
+    assert_eq!(crate::reject::rejected(&last), None);
+}
+
+#[test]
 fn a_move_that_was_undone_is_not_the_one_found() {
     let p = live("undone", true);
     edit(&p, "first", json!([{"op": "trim", "clip": 2, "edge": "end", "frames": -2}])).unwrap();

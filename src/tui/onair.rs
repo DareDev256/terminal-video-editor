@@ -17,8 +17,6 @@ const REST: f64 = 2.5;
 const ROOM: f64 = 0.5;
 /// What the agent does between moves is said once its last reason has had time to be read.
 const READ: f64 = 2.6;
-/// A second X sooner than this is the first one kept down: terminals repeat a held key after about half a second.
-const HELD: Duration = Duration::from_millis(600);
 
 #[derive(Default)]
 pub(super) struct OnAir {
@@ -41,12 +39,10 @@ pub(super) struct OnAir {
     rest: Option<Instant>,
     /// frames the timeline has room for: from, to, since
     room: Option<(f64, f64, Instant)>,
-    /// the move a first press of X showed: a second one throws it out
+    /// the move X showed: Enter throws it out
     ask: Option<Found>,
     /// and it has been on screen
     shown: bool,
-    /// when X came last, held or pressed
-    x_at: Option<Instant>,
     /// the last reject, by its number in the log, until the agent is started again: it is woken for one it has not read
     told_off: Option<u64>,
 }
@@ -397,18 +393,23 @@ impl App {
         if !self.air.on() {
             return false;
         }
+        if k.kind == KeyEventKind::Release {
+            return true;
+        }
         if k.code == KeyCode::Char('e') && k.modifiers.contains(KeyModifiers::CONTROL) {
             self.air_end();
             return true;
         }
         let asked = self.air_asked().is_some();
         if k.code == KeyCode::Char('X') && !k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) && self.edit.is_none() && self.lib.is_none() {
-            let held = k.kind == KeyEventKind::Repeat || self.air.x_at.replace(Instant::now()).is_some_and(|t| t.elapsed() < HELD) || !self.air.shown;
-            match (asked, held) {
-                (false, _) if k.kind != KeyEventKind::Repeat => self.air_ask(),
-                (true, false) => self.air_reject(),
-                // A key kept down is one press: what it would throw out has not been read yet.
-                _ => {}
+            if !asked && k.kind == KeyEventKind::Press {
+                self.air_ask();
+            }
+            return true;
+        }
+        if asked && k.code == KeyCode::Enter && k.modifiers.is_empty() && self.edit.is_none() && self.lib.is_none() {
+            if self.air.shown && k.kind == KeyEventKind::Press {
+                self.air_reject();
             }
             return true;
         }
@@ -449,7 +450,7 @@ impl App {
         let (f, t) = (self.air.ask.as_ref()?, self.t.as_ref()?);
         let now = self.frame * t.frame_ticks();
         let here = match &f.thing {
-            Thing::Clip(id) => t.tracks.iter().flat_map(|k| &k.clips).any(|c| &c.id == id && now >= c.at_ticks && now < c.end()),
+            Thing::Clip(id) => self.picked_clip().is_some_and(|(_, _, c)| &c.id == id) || t.tracks.iter().flat_map(|k| &k.clips).any(|c| &c.id == id && now >= c.at_ticks && now < c.end()),
             Thing::Text(id) => self.picked_text.as_ref() == Some(id),
         };
         (here && t.revision_id == f.head && self.player.is_none() && self.back.is_none()).then_some(f)
@@ -490,7 +491,7 @@ impl App {
         self.fail(format!("Nothing to reject here: {}", why.map_or(String::new(), |e| e.to_string())));
     }
 
-    /// `X` again: that move goes, and the rest stays.
+    /// Enter: that move goes, and the rest stays.
     fn air_reject(&mut self) {
         let (Some(p), Some(old), Some(f)) = (self.p.clone(), self.t.clone(), self.air.ask.take()) else { return };
         match reject::reject(&p, &f) {
@@ -665,7 +666,7 @@ impl App {
             return still("stopped · space tries again");
         }
         if let Some(f) = self.air_asked() {
-            return (name, String::new(), format!("{} · X again throws it out", f.why), false);
+            return (name, String::new(), format!("{} · Enter throws it out", f.why), false);
         }
         if self.air.held() {
             return still("paused · n leaves a note here · space goes on");
@@ -826,7 +827,7 @@ impl App {
             }
             put(&mut y, "", &match f.stay { 1 => "The other clip stays.".to_string(), n => format!("The other {n} clips stay.") }, S::Plain, 1);
             y += 1;
-            put(&mut y, "", "X again throws it out", S::Accent, 1);
+            put(&mut y, "", "Enter throws it out", S::Accent, 1);
             put(&mut y, "", "esc keeps it", S::Dim, 1);
             return;
         }
@@ -874,7 +875,7 @@ impl App {
                 let (name, note, say, _) = self.air_words();
                 (" ▮▮ Stop here  space ", true, [name + ":", note, say].iter().filter(|w| !w.is_empty()).cloned().collect::<Vec<_>>().join(" "))
             } else if let Some(f) = self.air_asked() {
-                (" ▶ Go on      space  ", true, format!("X again throws out “{}” · {} · esc keeps it", f.why, f.what))
+                (" ▶ Go on      space  ", true, format!("Enter throws out “{}” · {} · esc keeps it", f.why, f.what))
             } else if self.air.running() {
                 (" ▮▮ Stop here  space ", true, format!("X rejects the move here · U its last one{locked}   ? keys · {}", s.brief))
             } else if self.air.held() {
@@ -1019,6 +1020,58 @@ mod tests {
         let mut new = old.clone();
         api::apply(&mut new, &ops).unwrap();
         (old, new)
+    }
+
+    fn rejecting_app(tag: &str) -> App {
+        let source = crate::core_tests::fixture(tag);
+        let p = session::start(&source.dir, "a fast fight", true, None).unwrap();
+        let seen = api::live_state(&p, 0).unwrap()["seen"].as_u64().unwrap();
+        api::live_edit(&p, &json!({"why": "shorter", "seen": seen, "ops": [{"op": "trim", "clip": 1, "edge": "end", "frames": -4}]})).unwrap();
+        let mut a = new_app(true);
+        a.t = Some(p.head().unwrap());
+        a.air.session = session::of(&p.events());
+        a.p = Some(p);
+        a
+    }
+
+    #[test]
+    fn a_held_x_reported_as_another_press_cannot_confirm() {
+        let mut a = rejecting_app("held-x");
+        let x = KeyEvent::new(KeyCode::Char('X'), KeyModifiers::SHIFT);
+        let head = a.t.as_ref().unwrap().revision_id.clone();
+        assert!(a.air_gate(&x));
+        a.air_drawn();
+        assert!(a.air_asked().is_some());
+        // Some terminals send a fresh press after the system's initial repeat delay.
+        std::thread::sleep(Duration::from_millis(650));
+        assert!(a.air_gate(&x));
+        assert_eq!(a.p.as_ref().unwrap().head_id().unwrap(), head);
+        assert!(a.air_gate(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)));
+        assert_ne!(a.p.as_ref().unwrap().head_id().unwrap(), head);
+    }
+
+    #[test]
+    fn releasing_x_cannot_open_or_confirm_a_reject() {
+        let mut a = rejecting_app("released-x");
+        let x = KeyEvent::new(KeyCode::Char('X'), KeyModifiers::SHIFT);
+        let release = KeyEvent::new_with_kind(x.code, x.modifiers, KeyEventKind::Release);
+        assert!(a.air_gate(&release));
+        assert!(a.air_asked().is_none());
+        assert!(a.air_gate(&x));
+        a.air_drawn();
+        assert!(a.air_gate(&release));
+        assert!(a.air_gate(&KeyEvent::new_with_kind(KeyCode::Enter, KeyModifiers::NONE, KeyEventKind::Release)));
+        assert!(a.air_asked().is_some());
+    }
+
+    #[test]
+    fn a_picked_clip_can_show_its_reject_away_from_the_playhead() {
+        let mut a = rejecting_app("picked-reject");
+        a.frame = 24;
+        a.picked = Some(("v1".into(), 0));
+        let x = KeyEvent::new(KeyCode::Char('X'), KeyModifiers::SHIFT);
+        assert!(a.air_gate(&x));
+        assert_eq!(a.air_asked().map(|f| &f.thing), Some(&Thing::Clip("setup".into())));
     }
 
     #[test]

@@ -370,14 +370,9 @@ pub fn run(open: Option<Project>, small: bool, hello: String) -> Result<()> {
     crate::engine::beside_main_loop(|| start(open, small, None, hello))
 }
 
-fn start(open: Option<Project>, small: bool, model: Option<&Path>, hello: String) -> Result<()> {
-    // SAFETY: isatty on the standard descriptors.
-    if unsafe { libc::isatty(0) == 0 || libc::isatty(1) == 0 } {
-        return Err(anyhow!("the editor needs a terminal; use status, note, propose or export from scripts"));
-    }
-    let open_default = open.is_none() && model.is_none();
+fn new_app(small: bool) -> App {
     let quiet = std::env::var("VS_QUIET").ok().and_then(|v| v.parse().ok()).unwrap_or(120);
-    let mut a = App {
+    App {
         seen: Default::default(), code: Default::default(),
         out: std::io::stdout(), pics: Screen::new(small), g: geometry(), prev: None, view: View::Gallery, cards: vec![], pick: 0,
         p: None, t: None, other: None, cmp_view: 0, stale: (false, false), frame: 0, mark: (None, None), input: None, edit: None,
@@ -388,7 +383,16 @@ fn start(open: Option<Project>, small: bool, model: Option<&Path>, hello: String
         picked: None, jobs: vec![], said: vec![], agent_sig: String::new(), waiting: None, frames: frames::Frames::new(), bad_frame: String::new(), light: (proxy::Mode::Auto, 0), light_sig: String::new(), incoming: HashMap::new(), looked: Instant::now(), building: None, model: None, mouse_at: (0, 0),
         dropping: None, films: HashMap::new(), movers: vec![], forming: forming::Forming::new(), motion_on: std::env::var("TCPRO_MOTION").map_or(true, |v| v != "0"), full: false,
         sent: None, log: vec![], settings: false, popups: true, flash: None, mode_sig: String::new(), renders: vec![], unseen: 0, show_renders: false, pop_until: None, act_sel: 0, act_new: HashMap::new(), act_clock: 0, ascii: std::env::var_os("TCPRO_ASCII").is_some(), back_to: View::Cut, word_row: (0, vec![]), word_boxes: vec![], word_sizes: HashMap::new(), picture_box: Rect { x: 0, y: 0, w: 1, h: 1 }, picked_text: None, held_text: None,
-    };
+    }
+}
+
+fn start(open: Option<Project>, small: bool, model: Option<&Path>, hello: String) -> Result<()> {
+    // SAFETY: isatty on the standard descriptors.
+    if unsafe { libc::isatty(0) == 0 || libc::isatty(1) == 0 } {
+        return Err(anyhow!("the editor needs a terminal; use status, note, propose or export from scripts"));
+    }
+    let open_default = open.is_none() && model.is_none();
+    let mut a = new_app(small);
     a.start_settings();
     terminal::enable_raw_mode()?;
     execute!(a.out, terminal::EnterAlternateScreen, event::EnableMouseCapture, event::EnableBracketedPaste)?;
@@ -2200,7 +2204,7 @@ impl App {
             rows.insert(0, ("FCP keys", "Final Cut's own. Settings (,) 4 brings back the 0.8 keys. j k l play back, stop, forward (again for 2x, 4x, 8x); i o mark the range, x marks the clip, / plays it, ctrl-l loops, delete takes it out, esc clears it; shift-left and shift-right move 10 frames (10 frames of the item when one is in front); ctrl-p goes to a time; Z fits the cut; A audio lane; L library; w e d q put the chosen library item (its marked range, or all of it) into the cut: insert at the playhead, add to the end, overwrite at the playhead, connect on top; enter or I clip settings; X cancels the countdown; esc never opens the gallery (g does)"));
         }
         if self.air.on() {
-            rows.insert(0, ("LIVE", "space stops the agent and the picture, space again: both go on; n a note on this frame, settled first when you play (dictated words make one by themselves); X shows its move on the clip under the playhead (c picks another lane), X again throws out that one move and keeps every later one, and what is connected to a clip that goes, goes with it; U takes back its last move; what you cut by hand carries ☺ and is locked against it; ctrl-e ends the session, the cut stays"));
+            rows.insert(0, ("LIVE", "space stops the agent and the picture, space again: both go on; n a note on this frame, settled first when you play (dictated words make one by themselves); X shows its move on the clip under the playhead (c picks another lane), Enter throws out that one move and keeps every later one, and what is connected to a clip that goes, goes with it; U takes back its last move; what you cut by hand carries ☺ and is locked against it; ctrl-e ends the session, the cut stays"));
         }
         if let Some((name, rows)) = self.help_rows() {
             c.text(2, 1, c.w, &format!("tcpro · {name} keys"), S::Bold);

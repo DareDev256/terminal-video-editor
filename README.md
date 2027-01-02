@@ -46,7 +46,7 @@ The source is a folder of footage, one video, or a tcpro project. tcpro makes a 
 |---|---|
 | space | stops both: the picture freezes, and the agent stops after the clip it is on. Again: both go on. Any edit or click by you stops them too |
 | n | a note on the frame you see. The agent settles it first, on that clip, then carries it to the others it holds for |
-| X | rejects any one move, not only the last. On the clip under the playhead, the first press shows what the agent did there: its reason, old and new in point and length. The second throws out that move only. Every later one stays, and the agent is told not to make it again. esc keeps it |
+| X | shows what the agent did on the picked clip or the clip under the playhead, with its reason, old and new in point and length. Enter throws out that move only. Every later one stays, and the agent is told not to make it again. esc keeps it |
 | U | takes back the agent's last move, one press a move |
 | ctrl-e | ends the session; the cut stays yours |
 

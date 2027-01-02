@@ -50,7 +50,9 @@ pub struct Found {
 
 /// The version a line in the log says was rejected.
 pub fn rejected(e: &Event) -> Option<&str> {
-    e.detail.strip_prefix(SIGN).filter(|_| e.actor == "human" && e.kind == "edit")?.trim_start().split(':').next().filter(|r| !r.is_empty())
+    let detail = e.detail.strip_prefix(SIGN)?.strip_prefix(' ')?;
+    let (rev, _) = detail.trim_start().split_once(':')?;
+    (e.actor == "human" && e.kind == "edit" && !rev.is_empty()).then_some(rev)
 }
 
 /// A log line as a person reads it: without the number of the version.
@@ -95,12 +97,29 @@ pub fn find(p: &Project, h: &Timeline, thing: &Thing) -> Result<Found> {
             bail!("that one is yours: you changed it last");
         }
         let order = |t: &Timeline| main(t).iter().map(|c| c.id.clone()).collect::<Vec<_>>();
+        let steps = &steps[i + 1..];
         let mut later = vec![order(&after)];
-        for l in &steps[i + 1..] {
+        for l in steps {
             later.push(order(&p.load(&l.was)?));
         }
         later.push(order(h));
-        return told(h, before, after, thing, &ids, &s.first, &later);
+        // If they already threw out a later change to the same parts, the earlier one can go too.
+        let already_rejected = |b: &Clip, a: &Clip| -> Result<bool> {
+            for s in steps.iter().rev() {
+                if clip(&p.load(&s.was)?, &a.id).is_some_and(|(_, _, c)| c.hand) {
+                    continue;
+                }
+                let Some(rev) = rejected(&s.first) else { break };
+                let after = p.load(rev)?;
+                let Some(parent) = after.parent_revision_id.as_deref() else { break };
+                let before = p.load(parent)?;
+                let (Some((_, _, x)), Some((_, _, y))) = (clip(&before, &a.id), clip(&after, &a.id)) else { break };
+                return Ok(parts(b, a).into_iter().zip(parts(x, y)).all(|(want, had)| !want || had));
+            }
+            Ok(false)
+        };
+        let cut = without(h, &before, &after, thing, &ids, &later, &already_rejected)?;
+        return told(h, before, after, thing, &ids, &s.first, cut);
     }
     bail!("the agent has not touched that one: it was there when the session began")
 }
@@ -146,7 +165,7 @@ pub fn again(p: &Project, was: &Timeline, now: &Timeline) -> Result<()> {
         let new: Vec<Clip> = clips(now, was).into_iter().filter(|y| !split(y)).collect();
         let close = |x: &Place, y: &Place, long: i64| x.0 == y.0 && (x.1 - y.1).abs() < long;
         for x in clips(&a, &b) {
-            for y in new.iter().filter(|y| y.asset_id == x.asset_id && 2 * (y.source_end().min(x.source_end()) - y.source_in_ticks.max(x.source_in_ticks)) > x.duration_ticks) {
+            for y in new.iter().filter(|y| y.asset_id == x.asset_id && 2 * (y.source_end().min(x.source_end()) - y.source_in_ticks.max(x.source_in_ticks)) > x.source_end() - x.source_in_ticks) {
                 let same = match (beside(&a, &x.id), beside(now, &y.id)) {
                     (Some(p), Some(q)) => p.0 == q.0 || (p.1.is_some() && p.1 == q.1),
                     (None, None) => close(&stand(&a, x.at_ticks), &stand(now, y.at_ticks), x.duration_ticks),
@@ -207,7 +226,14 @@ fn did(old: &Timeline, new: &Timeline) -> Did {
         match clip(new, &c.id) {
             None => _ = d.gone.insert(c.id.clone()),
             Some((_, _, n)) => {
-                if Some(k.id.as_str()) != first && there(new, &place(old, c)).is_some_and(|at| at != n.at_ticks) {
+                let moved = if Some(k.id.as_str()) == first {
+                    false
+                } else if follows(k) {
+                    there(new, &place(old, c)).is_some_and(|at| at != n.at_ticks)
+                } else {
+                    c.at_ticks != n.at_ticks
+                };
+                if moved {
                     d.moved.insert(c.id.clone());
                 }
                 if d.moved.contains(&c.id) || content(c) != content(n) {
@@ -249,6 +275,10 @@ fn core(c: &Clip) -> String {
     content(&c)
 }
 
+fn parts(b: &Clip, a: &Clip) -> [bool; 3] {
+    [core(b) != core(a), b.fx.look != a.fx.look, b.transition != a.transition]
+}
+
 /// A clip as it is now, less what the move from `b` to `a` did to it. None: that has been changed again since.
 fn less(b: &Clip, a: &Clip, h: &Clip, whatever: bool) -> Option<Clip> {
     let theirs = core(b) != core(a);
@@ -266,9 +296,19 @@ fn less(b: &Clip, a: &Clip, h: &Clip, whatever: bool) -> Option<Clip> {
     Some(c)
 }
 
+/// Music and locked lanes stand still: back to its own lane and its own time.
+fn put_back(k: &mut Track, c: Clip) -> Result<()> {
+    if k.clips.iter().any(|o| o.end() > c.at_ticks && o.at_ticks < c.end()) {
+        bail!("something else lies where {} was on {}: make room there first", c.name, k.id.to_uppercase());
+    }
+    k.clips.push(c);
+    k.clips.sort_by_key(|c| c.at_ticks);
+    Ok(())
+}
+
 /// The cut `h` without the move from `b` to `a`.
 /// `later`: the order of the main track in each version from `a` to `h`.
-fn without(h: &Timeline, b: &Timeline, a: &Timeline, thing: &Thing, ids: &[String], later: &[Vec<String>]) -> Result<Timeline> {
+fn without(h: &Timeline, b: &Timeline, a: &Timeline, thing: &Thing, ids: &[String], later: &[Vec<String>], already_rejected: &dyn Fn(&Clip, &Clip) -> Result<bool>) -> Result<Timeline> {
     let (d, since) = (did(b, a), did(a, h));
     let (w, words_since) = (words(b, a), words(a, h));
     let first = video_index(h)?;
@@ -283,7 +323,10 @@ fn without(h: &Timeline, b: &Timeline, a: &Timeline, thing: &Thing, ids: &[Strin
         let now = clip(h, id).map(|x| x.2);
         let on = match (now, clip(b, id)) {
             (Some(n), None) => since.changed.contains(id).then_some(n.hand),
-            (Some(n), Some((_, _, c))) => (less(c, was, n, false).is_none() || (d.moved.contains(id) && since.moved.contains(id) && main(a).iter().all(|m| &m.id != id))).then_some(n.hand),
+            (Some(n), Some((_, _, c))) => {
+                let locked = n.hand && parts(c, was).contains(&true) && !already_rejected(c, was)?;
+                (locked || less(c, was, n, false).is_none() || (d.moved.contains(id) && since.moved.contains(id) && main(a).iter().all(|m| &m.id != id))).then_some(n.hand)
+            }
             (None, _) => None,
         };
         if let Some(hand) = on {
@@ -342,6 +385,7 @@ fn without(h: &Timeline, b: &Timeline, a: &Timeline, thing: &Thing, ids: &[Strin
     let mut loose: Vec<(String, String, Clip, Place)> = vec![];
     for k in t.tracks.iter_mut().enumerate().filter(|(i, _)| *i != first).map(|x| x.1) {
         let rides = follows(k);
+        let mut fixed = vec![];
         for c in std::mem::take(&mut k.clips) {
             let (was, then) = (clip(b, &c.id), clip(a, &c.id));
             match (was, then) {
@@ -352,7 +396,7 @@ fn without(h: &Timeline, b: &Timeline, a: &Timeline, thing: &Thing, ids: &[Strin
                     if rides {
                         loose.push((k.kind.clone(), k.id.clone(), n, spot));
                     } else {
-                        k.clips.push(Clip { at_ticks: if d.moved.contains(&c.id) { x.at_ticks } else { c.at_ticks }, ..n });
+                        fixed.push(Clip { at_ticks: if d.moved.contains(&c.id) { x.at_ticks } else { c.at_ticks }, ..n });
                     }
                 }
                 _ => {
@@ -368,24 +412,24 @@ fn without(h: &Timeline, b: &Timeline, a: &Timeline, thing: &Thing, ids: &[Strin
                 }
             }
         }
+        for c in fixed {
+            put_back(k, c)?;
+        }
     }
     for (k, c) in b.tracks.iter().flat_map(|k| k.clips.iter().map(move |c| (k, c))).filter(|(_, c)| d.gone.contains(&c.id) && main(b).iter().all(|m| m.id != c.id)) {
+        let mut c = c.clone();
+        c.hand |= ids[1..].contains(&c.id);
         if follows(k) {
-            loose.push((k.kind.clone(), k.id.clone(), c.clone(), old(place(b, c))));
+            let spot = old(place(b, &c));
+            loose.push((k.kind.clone(), k.id.clone(), c, spot));
             continue;
         }
-        // Music and locked lanes stand still: back to its own lane and its own time.
-        let mut c = c.clone();
         if clip(&t, &c.id).is_some() {
             c.id = fresh_id(&names);
             names.tracks[first].clips.push(c.clone());
         }
         match t.tracks.iter_mut().find(|n| n.id == k.id) {
-            Some(n) if n.clips.iter().all(|o| o.end() <= c.at_ticks || o.at_ticks >= c.end()) => {
-                n.clips.push(c);
-                n.clips.sort_by_key(|c| c.at_ticks);
-            }
-            Some(_) => bail!("something else lies where {} was on {}: make room there first", c.name, k.id.to_uppercase()),
+            Some(n) => put_back(n, c)?,
             None => t.tracks.push(Track { clips: vec![c], ..k.clone() }),
         }
     }
@@ -483,6 +527,7 @@ fn without(h: &Timeline, b: &Timeline, a: &Timeline, thing: &Thing, ids: &[Strin
 
     let ft = t.frame_ticks();
     let last = (t.duration_ticks() - ft).max(0);
+    let picture = t.tracks.iter().find(|k| k.kind == "video");
     for (n, was) in t.notes.iter_mut().zip(&h.notes) {
         // A note stays on its picture; where that is gone, it stays where it was, inside the cut.
         let (mut id, mut off) = stand(h, was.start_ticks);
@@ -499,7 +544,7 @@ fn without(h: &Timeline, b: &Timeline, a: &Timeline, thing: &Thing, ids: &[Strin
             }
         }
         let (id, off) = named((id, off));
-        let on = t.tracks[first].clips.iter().find(|c| c.id == id).map(|c| (c.at_ticks + off).clamp(c.at_ticks, (c.end() - ft).max(c.at_ticks)));
+        let on = picture.and_then(|k| k.clips.iter().find(|c| c.id == id)).map(|c| (c.at_ticks + off).clamp(c.at_ticks, (c.end() - ft).max(c.at_ticks)));
         let at = on.unwrap_or(was.start_ticks).clamp(0, last) / ft * ft;
         n.end_ticks = was.end_ticks.map(|e| at + e - was.start_ticks);
         n.start_ticks = at;
@@ -511,7 +556,7 @@ fn without(h: &Timeline, b: &Timeline, a: &Timeline, thing: &Thing, ids: &[Strin
     }
     // What they put back is their choice: the agent leaves it alone. The neighbours stay free.
     match thing {
-        Thing::Clip(_) => t.tracks.iter_mut().flat_map(|k| &mut k.clips).filter(|c| c.id == ids[0] || (ids.contains(&c.id) && (d.changed.contains(&c.id) || d.gone.contains(&c.id)))).for_each(|c| c.hand = true),
+        Thing::Clip(_) => t.tracks.iter_mut().flat_map(|k| &mut k.clips).filter(|c| c.id == ids[0] || (ids.contains(&c.id) && d.changed.contains(&c.id))).for_each(|c| c.hand = true),
         Thing::Text(id) => t.texts.iter_mut().filter(|x| &x.id == id).for_each(|x| x.hand = true),
     }
     Ok(t)
@@ -560,7 +605,7 @@ fn replay(mut o: Vec<String>, versions: &[Vec<String>], out: &BTreeSet<String>, 
             }
         }
         for (i, id) in y.iter().enumerate().filter(|(_, id)| !x.contains(id)) {
-            debug_assert!(!o.contains(id));
+            o.retain(|x| x != id);
             put(&mut o, y, i, out, whole);
         }
     }
@@ -626,8 +671,7 @@ fn both(name: &str, old: String, new: String) -> String {
     if old == new { format!("{name} {new}") } else { format!("{name} {old} → {new}") }
 }
 
-fn told(h: &Timeline, b: Timeline, a: Timeline, thing: &Thing, ids: &[String], e: &Event, later: &[Vec<String>]) -> Result<Found> {
-    let cut = without(h, &b, &a, thing, ids, later)?;
+fn told(h: &Timeline, b: Timeline, a: Timeline, thing: &Thing, ids: &[String], e: &Event, cut: Timeline) -> Result<Found> {
     let d = did(&b, &a);
     let label = |t: &Timeline, id: &str| t.asset(id).map_or(id.to_string(), |x| x.label.clone());
     let nth = |t: &Timeline, id: &str| main(t).iter().position(|c| c.id == id).map_or(0, |i| i + 1);
