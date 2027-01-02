@@ -100,7 +100,7 @@ pub fn set_film(on: bool) {
 }
 
 /// For screen recordings: an absolute path shows as its file name, and the home folder is `~`.
-fn scrub(t: &str) -> String {
+pub(crate) fn scrub(t: &str) -> String {
     t.split(' ')
         .map(|w| {
             let bare = w.trim_matches(|c: char| matches!(c, '"' | '\'' | '(' | ')' | ','));

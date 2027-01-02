@@ -280,33 +280,53 @@ fn clips_own_sound(t: &Timeline, pictures: &[Clip]) -> Vec<String> {
 
 /// `own`: ids of sound that belongs to the clips that went, which reads as a fault if named.
 pub(crate) fn lost_with(before: &Timeline, after: &Timeline, own: &[String]) -> String {
+    loss_warning(before, after, own, usize::MAX).0
+}
+
+/// Build the warning and return the IDs of the titles named in it. Shorten only between entries.
+pub(crate) fn loss_warning(before: &Timeline, after: &Timeline, own: &[String], limit: usize) -> (String, Vec<String>) {
     let main = before.tracks.iter().position(|k| k.kind == "video");
     let still: Vec<&str> = after.tracks.iter().flat_map(|k| &k.clips).map(|c| c.id.as_str()).collect();
-    let mut names: Vec<String> = Vec::new();
+    let mut losses = Vec::new();
     for (i, k) in before.tracks.iter().enumerate() {
         if Some(i) == main || k.role == "music" {
             continue;
         }
         for c in k.clips.iter().filter(|c| !still.contains(&c.id.as_str()) && !own.contains(&c.id)) {
-            if !names.contains(&c.name) {
-                names.push(c.name.clone());
+            if !losses.iter().any(|(name, _)| name == &c.name) {
+                losses.push((c.name.clone(), None));
             }
         }
     }
-    let texts: Vec<String> = before.texts.iter().filter(|x| !after.texts.iter().any(|y| y.id == x.id)).map(|x| format!("text \"{}\"", x.text)).collect();
+    losses.extend(before.texts.iter().filter(|x| !after.texts.iter().any(|y| y.id == x.id)).map(|x| (format!("text \"{}\"", x.text), Some(x.id.clone()))));
     let few = |n: usize, what: &str| (n > 0).then(|| format!("{n} {what}{}", if n == 1 { "" } else { "s" }));
     let counted = [
         few(before.captions.len().saturating_sub(after.captions.len()), "caption"),
         few(before.notes.len().saturating_sub(after.notes.len()), "note"),
         few(before.markers.len().saturating_sub(after.markers.len()), "marker"),
     ];
-    names.extend(texts);
-    names.extend(counted.into_iter().flatten());
-    if names.is_empty() {
-        String::new()
-    } else {
-        format!(" (went with it: {})", names.join(", "))
+    losses.extend(counted.into_iter().flatten().map(|name| (name, None)));
+    if losses.is_empty() {
+        return (String::new(), Vec::new());
     }
+    let mut warning = " (went with it: ".to_string();
+    let mut width = warning.chars().count();
+    let mut named = Vec::new();
+    for (i, (name, id)) in losses.into_iter().enumerate() {
+        if i > 0 {
+            warning.push_str(", ");
+            width += 2;
+        }
+        width += name.chars().count();
+        if width > limit {
+            warning.push('…');
+            break;
+        }
+        warning.push_str(&name);
+        named.extend(id);
+    }
+    warning.push(')');
+    (warning, named)
 }
 
 pub(crate) fn follows(tr: &Track) -> bool {

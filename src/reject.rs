@@ -6,10 +6,10 @@
 //! touched, nothing is done and that clip is named.
 use crate::edit::sound_of;
 use crate::model::{Clip, Text, Timeline, Track, TICKS};
-use crate::ops::{drop_broken_transitions, follows, fresh_id, lost_with, repack, settle, video_index};
+use crate::ops::{drop_broken_transitions, follows, fresh_id, loss_warning, repack, settle, video_index};
 use crate::session::{content, shuffled, slid, stand, word_touched};
 use crate::store::{lost_transitions, Event, Project, Step};
-use anyhow::{bail, Result};
+use anyhow::{anyhow, bail, Result};
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -45,7 +45,14 @@ pub struct Found {
     pub stay: usize,
     /// a note the move had settled is open again
     pub note: Option<String>,
+    named_locked_texts: Vec<String>,
     cut: Timeline,
+}
+
+impl Found {
+    pub(crate) fn requires_full_warning(&self) -> bool {
+        !self.named_locked_texts.is_empty()
+    }
 }
 
 /// The version a line in the log says was rejected.
@@ -94,6 +101,9 @@ pub fn find(p: &Project, h: &Timeline, thing: &Thing) -> Result<Found> {
             continue;
         }
         if s.first.actor != "agent" {
+            if ids.len() > 1 && !touches(&before, &after, thing, &ids[..1]) {
+                bail!("you changed its sound by hand: that locked sound stays, so nothing was done");
+            }
             bail!("that one is yours: you changed it last");
         }
         let order = |t: &Timeline| main(t).iter().map(|c| c.id.clone()).collect::<Vec<_>>();
@@ -103,9 +113,10 @@ pub fn find(p: &Project, h: &Timeline, thing: &Thing) -> Result<Found> {
             later.push(order(&p.load(&l.was)?));
         }
         later.push(order(h));
-        let cut = without(h, &before, &after, thing, &ids, &later)?;
-        keep_locked(p, h, &cut, &before, &after, thing, steps)?;
-        return told(h, before, after, thing, &ids, &s.first, cut);
+        let Trial { timeline, halves } = without(h, &before, &after, thing, &ids, &later)?;
+        let found = told(h, &before, &after, thing, &ids, &s.first, timeline)?;
+        keep_locked(p, h, &found, &halves, &before, &after, steps)?;
+        return Ok(found);
     }
     bail!("the agent has not touched that one: it was there when the session began")
 }
@@ -117,6 +128,9 @@ pub fn reject(p: &Project, seen: &Found) -> Result<(Timeline, Found)> {
     let f = find(p, &h, &seen.thing)?;
     if h.revision_id != seen.head || f.rev != seen.rev {
         bail!("the cut has changed since you looked, so nothing was done: look again");
+    }
+    if f.requires_full_warning() && (f.named_locked_texts != seen.named_locked_texts || f.with != seen.with) {
+        bail!("the warning about locked text has changed, so nothing was done: look again");
     }
     let new = f.cut.clone();
     let line = format!("{SIGN} {}: “{}” · {} {}{}{}", f.rev, f.why, f.name, if f.out { "is out" } else { "is as it was" }, f.with, Some(lost_transitions(&h, &new)).filter(|l| !l.is_empty()).map(|l| format!(" · {}", l.trim_end_matches([' ', '·']))).unwrap_or_default());
@@ -180,19 +194,29 @@ fn clip<'a>(t: &'a Timeline, id: &str) -> Option<(&'a Track, usize, &'a Clip)> {
 }
 
 /// Compare the finished cut with the one the person actually locked.
-fn keep_locked(p: &Project, h: &Timeline, t: &Timeline, b: &Timeline, a: &Timeline, thing: &Thing, steps: &[Step]) -> Result<()> {
+fn keep_locked(p: &Project, h: &Timeline, found: &Found, halves: &[Split], b: &Timeline, a: &Timeline, steps: &[Step]) -> Result<()> {
+    let (t, thing) = (&found.cut, &found.thing);
     let picked = match thing {
-        Thing::Clip(id) => clip(h, id),
+        Thing::Clip(id) => main(h).iter().find(|c| &c.id == id),
         Thing::Text(_) => None,
     };
-    let own = picked.filter(|(k, _, _)| k.kind == "video").map_or_else(Vec::new, |(_, _, c)| sound_of(h, c));
+    let own = picked.map_or_else(Vec::new, |c| sound_of(h, c));
     for (k, tr) in h.tracks.iter().enumerate() {
         for (i, c) in tr.clips.iter().enumerate().filter(|(_, c)| c.hand) {
-            if matches!(thing, Thing::Clip(id) if id == &c.id) || own.contains(&(k, i)) {
+            if matches!(thing, Thing::Clip(id) if id == &c.id) {
+                continue;
+            }
+            if let Some(picture) = picked.filter(|_| own.contains(&(k, i))) {
+                let kept = clip(t, &c.id).is_some_and(|(_, _, n)| {
+                    n.hand && content(c) == content(n) && same_place(h, t, &c.id, halves)
+                });
+                if !kept && separately_locked_sound(p, &picture.id, &c.id, steps)? {
+                    bail!("you changed or locked the sound “{}” separately: that locked sound stays, so nothing was done", c.name);
+                }
                 continue;
             }
             if let Some((_, _, n)) = clip(t, &c.id) {
-                if n.hand && same_place(h, t, &c.id) {
+                if n.hand && same_place(h, t, &c.id, halves) {
                     let (here, next) = (clip_parts(c)?, clip_parts(n)?);
                     let changed = changed_parts(&here, &next);
                     if changed.is_empty() {
@@ -210,12 +234,42 @@ fn keep_locked(p: &Project, h: &Timeline, t: &Timeline, b: &Timeline, a: &Timeli
             bail!("you changed {} by hand: rejecting this move would change that locked clip, so nothing was done", c.name);
         }
     }
+    for x in h.texts.iter().filter(|x| x.hand && !matches!(thing, Thing::Text(id) if id == &x.id)) {
+        if found.named_locked_texts.contains(&x.id) {
+            continue;
+        }
+        let kept = t.texts.iter().find(|n| n.id == x.id).is_some_and(|n| {
+            *x == Text { at_ticks: x.at_ticks, ..n.clone() }
+                && same_rider_place(h, t, stand(h, x.at_ticks), stand(t, n.at_ticks), halves)
+        });
+        if !kept {
+            bail!("you changed the text “{}” by hand: rejecting this move would change that locked text, so nothing was done", x.text);
+        }
+    }
     Ok(())
+}
+
+/// A human step that changes or locks the sound with the picture untouched is proof of a separate lock.
+fn separately_locked_sound(p: &Project, picture: &str, sound: &str, steps: &[Step]) -> Result<bool> {
+    let owns = |t: &Timeline, c: &Clip| sound_of(t, c).iter().any(|&(k, i)| t.tracks[k].clips[i].id == sound);
+    for s in steps.iter().filter(|s| s.first.actor == "human" && s.first.kind == "edit") {
+        let (before, after) = (p.load(&s.was)?, p.load(&s.first.revision)?);
+        let (Some((_, _, x)), Some((_, _, y))) = (clip(&before, picture), clip(&after, picture)) else { continue };
+        if x.hand != y.hand || content(x) != content(y) || !same_place(&before, &after, picture, &[]) {
+            continue;
+        }
+        let (Some((_, _, a)), Some((_, _, b))) = (clip(&before, sound), clip(&after, sound)) else { continue };
+        if b.hand && owns(&before, x) && owns(&after, y)
+            && (!a.hand || content(a) != content(b) || a.at_ticks - x.at_ticks != b.at_ticks - y.at_ticks) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Compare lane and order among surviving clips. A ripple can add or subtract picture duration
 /// ahead of a clip, and a connected clip can travel by that same amount.
-fn same_place(h: &Timeline, t: &Timeline, id: &str) -> bool {
+fn same_place(h: &Timeline, t: &Timeline, id: &str, halves: &[Split]) -> bool {
     let (Some((k, i, c)), Some((l, j, n))) = (clip(h, id), clip(t, id)) else { return false };
     if !same_order(k, i, l, j) {
         return false;
@@ -225,23 +279,47 @@ fn same_place(h: &Timeline, t: &Timeline, id: &str) -> bool {
     if main != next_picture.is_some_and(|v| v.id == l.id) {
         return false;
     }
-    if c.at_ticks == n.at_ticks {
-        return true;
-    }
     if main {
-        return before_gap(k, i) == before_gap(l, j);
+        return c.at_ticks == n.at_ticks || before_gap(k, i) == before_gap(l, j);
     }
-    if !follows(k) || !follows(l) {
-        return false;
+    match (follows(k), follows(l)) {
+        (true, true) => same_rider_place(h, t, place(h, c), place(t, n), halves),
+        (false, false) => c.at_ticks == n.at_ticks,
+        _ => false,
     }
-    let (Some(v), Some(w)) = (picture, next_picture) else { return false };
-    let (anchor, offset) = place(h, c);
-    if let (Some(i), Some(j)) = (v.clips.iter().position(|x| x.id == anchor), w.clips.iter().position(|x| x.id == anchor)) {
-        return same_order(v, i, w, j) && before_gap(v, i) == before_gap(w, j)
-            && n.at_ticks == (w.clips[j].at_ticks + offset).max(0);
+}
+
+fn same_rider_place(h: &Timeline, t: &Timeline, (anchor, offset): Place, (next_anchor, next_offset): Place, halves: &[Split]) -> bool {
+    let (Some(v), Some(w)) = (h.video(), t.video()) else { return false };
+    if anchor.is_empty() && next_anchor.is_empty() {
+        let tail = |k: &Track, at| at - k.clips.last().map_or(0, Clip::end);
+        let (was, now) = (tail(v, offset), tail(w, next_offset));
+        return match (was >= 0, now >= 0) {
+            (true, true) => was == now,
+            (false, false) => offset == next_offset,
+            _ => false,
+        };
     }
-    let end = |v: &Track| v.clips.last().map_or(0, Clip::end);
-    anchor.is_empty() && c.at_ticks >= end(v) && n.at_ticks == (c.at_ticks + end(w) - end(v)).max(0)
+    let (Some(i), Some(j)) = (v.clips.iter().position(|x| x.id == anchor), w.clips.iter().position(|x| x.id == next_anchor)) else { return false };
+    let (i, offset) = if anchor == next_anchor {
+        (i, offset)
+    } else {
+        // Rejoining a split preserves the rider if both halves still map to the same source frames.
+        let Some((_, _, split_at)) = halves.iter().find(|(half, whole, _)| *half == anchor && *whole == next_anchor) else { return false };
+        let Some(left) = v.clips[..i].iter().position(|x| x.id == next_anchor) else { return false };
+        let (first, second, joined) = (&v.clips[left], &v.clips[i], &w.clips[j]);
+        let fits = |part: &Clip, at| {
+            part.asset_id == joined.asset_id && part.fx.speed == [1.0, 1.0]
+                && part.source_in_ticks == joined.source_in_ticks + at && at + part.duration_ticks <= joined.duration_ticks
+        };
+        if joined.fx.speed != [1.0, 1.0] || first.duration_ticks != *split_at || !fits(first, 0) || !fits(second, *split_at)
+            || v.clips[left..=i].windows(2).any(|pair| pair[0].end() != pair[1].at_ticks)
+            || v.clips[left + 1..i].iter().any(|c| w.clips.iter().any(|n| n.id == c.id)) {
+            return false;
+        }
+        (left, offset + split_at)
+    };
+    offset == next_offset && same_order(v, i, w, j) && before_gap(v, i) == before_gap(w, j)
 }
 
 fn same_order(k: &Track, i: usize, l: &Track, j: usize) -> bool {
@@ -283,7 +361,7 @@ fn locked_by_reject(p: &Project, id: &str, mut needed: BTreeSet<&str>, steps: &[
     for (i, s) in steps.iter().enumerate().rev() {
         let (before, after) = (p.load(&s.was)?, p.load(&s.first.revision)?);
         let (Some((_, _, was)), Some((_, _, now))) = (clip(&before, id), clip(&after, id)) else { return Ok(false) };
-        if !now.hand || !same_place(&before, &after, id) {
+        if !now.hand || !same_place(&before, &after, id, &[]) {
             return Ok(false);
         }
         let (was_parts, now_parts) = (clip_parts(was)?, clip_parts(now)?);
@@ -330,6 +408,13 @@ fn there(t: &Timeline, p: &Place) -> Option<i64> {
     main(t).iter().find(|c| c.id == p.0).map(|c| (c.at_ticks + p.1).max(0))
 }
 
+/// An item in a gap stays at its tick. After the picture it follows the end of the cut.
+fn unanchored_at(from: &Timeline, to: &Timeline, at: i64) -> i64 {
+    let end = |t: &Timeline| main(t).last().map_or(0, Clip::end);
+    let tail = at - end(from);
+    if tail >= 0 { end(to) + tail } else { at }
+}
+
 /// What one version did to another.
 #[derive(Default)]
 struct Did {
@@ -352,7 +437,9 @@ fn did(old: &Timeline, new: &Timeline) -> Did {
                 let moved = if Some(k.id.as_str()) == first {
                     false
                 } else if follows(k) {
-                    there(new, &place(old, c)).is_some_and(|at| at != n.at_ticks)
+                    let spot = place(old, c);
+                    let at = if spot.0.is_empty() { Some(unanchored_at(old, new, spot.1)) } else { there(new, &spot) };
+                    at.is_some_and(|at| at != n.at_ticks)
                 } else {
                     c.at_ticks != n.at_ticks
                 };
@@ -427,15 +514,16 @@ fn put_back(k: &mut Track, c: Clip) -> Result<()> {
 
 /// The cut `h` without the move from `b` to `a`.
 /// `later`: the order of the main track in each version from `a` to `h`.
-fn without(h: &Timeline, b: &Timeline, a: &Timeline, thing: &Thing, ids: &[String], later: &[Vec<String>]) -> Result<Timeline> {
+fn without(h: &Timeline, b: &Timeline, a: &Timeline, thing: &Thing, ids: &[String], later: &[Vec<String>]) -> Result<Trial> {
     let (d, since) = (did(b, a), did(a, h));
     let (w, words_since) = (words(b, a), words(a, h));
     let first = video_index(h)?;
-    let built = |name: &str, hand: bool| -> Result<Timeline> {
+    let built = |name: &str, hand: bool| {
         if hand {
-            bail!("you changed {name} by hand after this move, and it rests on it, so it stays");
+            anyhow!("you changed {name} by hand after this move, and it rests on it, so it stays")
+        } else {
+            anyhow!("{name} was changed again after this move and rests on it: reject that one first, there")
         }
-        bail!("{name} was changed again after this move and rests on it: reject that one first, there")
     };
     for id in d.added.iter().chain(&d.changed).filter(|id| !ids.contains(id)) {
         let Some((_, _, was)) = clip(a, id) else { continue };
@@ -448,11 +536,11 @@ fn without(h: &Timeline, b: &Timeline, a: &Timeline, thing: &Thing, ids: &[Strin
             (None, _) => None,
         };
         if let Some(hand) = on {
-            return built(&was.name, hand);
+            return Err(built(&was.name, hand));
         }
     }
     // The second half of a clip the move cut in two, which clip that was, and how far into it the half begins.
-    let halves: Vec<(String, String, i64)> = main(a).iter().filter(|x| d.added.contains(&x.id)).filter_map(|x| {
+    let halves: Vec<Split> = main(a).iter().filter(|x| d.added.contains(&x.id)).filter_map(|x| {
         // The same footage can be in the cut twice: the one that stood there, told from the end of the cut.
         let left = |t: &Timeline, c: &Clip| main(t).last().map_or(0, |l| l.end()) - c.end();
         let whole = main(b).iter().filter(|c| c.asset_id == x.asset_id && c.source_end() == x.source_end() && c.duration_ticks > x.duration_ticks && (d.changed.contains(&c.id) || d.gone.contains(&c.id))).min_by_key(|c| (left(a, x) - left(b, c)).abs())?;
@@ -469,7 +557,7 @@ fn without(h: &Timeline, b: &Timeline, a: &Timeline, thing: &Thing, ids: &[Strin
     }
     for id in w.added.iter().chain(&w.changed).filter(|id| !ids.contains(id) && words_since.changed.contains(*id)) {
         let now = h.texts.iter().find(|x| &x.id == id);
-        return built(&format!("the text “{}”", now.map_or("", |x| &x.text)), now.is_some_and(|x| x.hand));
+        return Err(built(&format!("the text “{}”", now.map_or("", |x| &x.text)), now.is_some_and(|x| x.hand)));
     }
 
     let mut t = h.clone();
@@ -588,7 +676,7 @@ fn without(h: &Timeline, b: &Timeline, a: &Timeline, thing: &Thing, ids: &[Strin
     }
     if let Some(id) = moved.iter().find(|id| !ids.contains(id) && since.moved.contains(*id) && clip(h, id).is_some()) {
         let c = clip(h, id).unwrap().2;
-        return built(&c.name, c.hand);
+        return Err(built(&c.name, c.hand));
     }
     let mut next: Vec<Clip> = vec![];
     let mut back: Vec<Clip> = vec![];
@@ -627,7 +715,11 @@ fn without(h: &Timeline, b: &Timeline, a: &Timeline, thing: &Thing, ids: &[Strin
         repack(&mut t, first, next);
     }
     for (kind, home, mut c, spot) in loose {
-        c.at_ticks = there(&t, &spot).unwrap_or(c.at_ticks).max(0);
+        c.at_ticks = if spot.0.is_empty() && d.moved.contains(&c.id) {
+            unanchored_at(b, &t, spot.1)
+        } else {
+            there(&t, &spot).unwrap_or(c.at_ticks).max(0)
+        };
         if clip(&t, &c.id).is_some() {
             c.id = fresh_id(&t);
         }
@@ -679,7 +771,15 @@ fn without(h: &Timeline, b: &Timeline, a: &Timeline, thing: &Thing, ids: &[Strin
         Thing::Clip(_) => t.tracks.iter_mut().flat_map(|k| &mut k.clips).filter(|c| c.id == ids[0] || (ids.contains(&c.id) && d.changed.contains(&c.id))).for_each(|c| c.hand = true),
         Thing::Text(id) => t.texts.iter_mut().filter(|x| &x.id == id).for_each(|x| x.hand = true),
     }
-    Ok(t)
+    Ok(Trial { timeline: t, halves })
+}
+
+/// The ID of a split-off half, the ID of the whole, and the offset where the half starts.
+type Split = (String, String, i64);
+
+struct Trial {
+    timeline: Timeline,
+    halves: Vec<Split>,
 }
 
 /// Before the name of a clip the move took out: another may carry that name since.
@@ -791,14 +891,14 @@ fn both(name: &str, old: String, new: String) -> String {
     if old == new { format!("{name} {new}") } else { format!("{name} {old} → {new}") }
 }
 
-fn told(h: &Timeline, b: Timeline, a: Timeline, thing: &Thing, ids: &[String], e: &Event, cut: Timeline) -> Result<Found> {
-    let d = did(&b, &a);
+fn told(h: &Timeline, b: &Timeline, a: &Timeline, thing: &Thing, ids: &[String], e: &Event, cut: Timeline) -> Result<Found> {
+    let d = did(b, a);
     let label = |t: &Timeline, id: &str| t.asset(id).map_or(id.to_string(), |x| x.label.clone());
     let nth = |t: &Timeline, id: &str| main(t).iter().position(|c| c.id == id).map_or(0, |i| i + 1);
     let (name, what, out) = match thing {
         Thing::Text(id) => {
             let find = |t: &Timeline| t.texts.iter().find(|x| &x.id == id).cloned();
-            let (old, new) = (find(&b), find(&a));
+            let (old, new) = (find(b), find(a));
             let text = new.as_ref().map_or(String::new(), |x| x.text.clone());
             let what = match (&old, &new) {
                 (Some(o), Some(n)) if o.text != n.text => format!("“{}” → “{}”", o.text, n.text),
@@ -809,17 +909,17 @@ fn told(h: &Timeline, b: Timeline, a: Timeline, thing: &Thing, ids: &[String], e
             (format!("the text “{text}”"), what, old.is_none())
         }
         Thing::Clip(id) => {
-            let (old, new) = (clip(&b, id).map(|x| x.2), clip(&a, id).map(|x| x.2));
+            let (old, new) = (clip(b, id).map(|x| x.2), clip(a, id).map(|x| x.2));
             let Some(n) = new else { bail!("that clip is gone") };
             let what = match old {
                 None => format!("not in the cut → in {}, {} long", secs(n.source_in_ticks), secs(n.duration_ticks)),
                 Some(o) => {
                     let mut v = vec![];
                     if o.asset_id != n.asset_id {
-                        v.push(both("shot", label(&b, &o.asset_id), label(&a, &n.asset_id)));
+                        v.push(both("shot", label(b, &o.asset_id), label(a, &n.asset_id)));
                     }
-                    if d.moved.contains(id) && nth(&b, id) > 0 {
-                        v.push(both("place", nth(&b, id).to_string(), nth(&a, id).to_string()));
+                    if d.moved.contains(id) && nth(b, id) > 0 {
+                        v.push(both("place", nth(b, id).to_string(), nth(a, id).to_string()));
                     }
                     if v.is_empty() || (o.source_in_ticks, o.duration_ticks) != (n.source_in_ticks, n.duration_ticks) {
                         v.push(both("in", secs(o.source_in_ticks), secs(n.source_in_ticks)));
@@ -851,7 +951,7 @@ fn told(h: &Timeline, b: Timeline, a: Timeline, thing: &Thing, ids: &[String], e
         }
     };
     let mut also: Vec<String> = vec![];
-    for (t, list) in [(&a, &d.added), (&a, &d.changed), (&b, &d.gone)] {
+    for (t, list) in [(a, &d.added), (a, &d.changed), (b, &d.gone)] {
         for c in main(t).iter().filter(|c| list.contains(&c.id) && !ids.contains(&c.id)) {
             if !also.contains(&c.name) {
                 also.push(c.name.clone());
@@ -861,9 +961,16 @@ fn told(h: &Timeline, b: Timeline, a: Timeline, thing: &Thing, ids: &[String], e
     let note = cut.notes.iter().zip(&h.notes).find(|(n, o)| n.state == "open" && o.state != "open").map(|(n, _)| n.body.clone());
     // Only what was put there since: what the move itself brought is no loss.
     let own: Vec<String> = d.added.iter().cloned().collect();
-    let mine = words(&b, &a).added;
+    let mine = words(b, a).added;
     let rest = Timeline { texts: h.texts.iter().filter(|x| !mine.contains(&x.id)).cloned().collect(), ..h.clone() };
-    let with = lost_with(&rest, &cut, &own);
+    let (with, mut named_locked_texts) = loss_warning(&rest, &cut, &own, 110);
+    // A named title can go only with a main-track shot this reject takes out.
+    named_locked_texts.retain(|id| matches!(thing, Thing::Clip(_)) && rest.texts.iter().any(|x| {
+        x.id == *id && x.hand && {
+            let (anchor, _) = stand(h, x.at_ticks);
+            !anchor.is_empty() && clip(&cut, &anchor).is_none()
+        }
+    }));
     let stay = main(&cut).iter().filter(|c| !ids.contains(&c.id) && !d.changed.contains(&c.id) && !d.gone.contains(&c.id)).count();
-    Ok(Found { thing: thing.clone(), rev: a.revision_id.clone(), head: h.revision_id.clone(), name, why: e.why.clone().unwrap_or_default(), what, also, with, out, stay, note, cut })
+    Ok(Found { thing: thing.clone(), rev: a.revision_id.clone(), head: h.revision_id.clone(), name, why: e.why.clone().unwrap_or_default(), what, also, with, out, stay, note, named_locked_texts, cut })
 }

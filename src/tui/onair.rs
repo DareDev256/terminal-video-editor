@@ -43,6 +43,7 @@ pub(super) struct OnAir {
     ask: Option<Found>,
     /// and it has been on screen
     shown: bool,
+    pub(super) loss_warning_drawn: bool,
     /// the last reject, by its number in the log, until the agent is started again: it is woken for one it has not read
     told_off: Option<u64>,
 }
@@ -409,7 +410,11 @@ impl App {
         }
         if asked && k.code == KeyCode::Enter && k.modifiers.is_empty() && self.edit.is_none() && self.lib.is_none() {
             if self.air.shown && k.kind == KeyEventKind::Press {
-                self.air_reject();
+                if !self.air.loss_warning_drawn && self.air_asked().is_some_and(Found::requires_full_warning) {
+                    self.fail("Make the pane larger to read the full warning about locked text");
+                } else {
+                    self.air_reject();
+                }
             }
             return true;
         }
@@ -792,7 +797,7 @@ impl App {
     }
 
     /// Beside the picture: the brief, the notes and what became of them, and each move with its reason, newest first.
-    pub(super) fn text_air(&self, c: &mut Canvas, t: &Timeline, a: Rect) {
+    pub(super) fn text_air(&mut self, c: &mut Canvas, t: &Timeline, a: Rect) {
         let (x, w, foot) = (a.x, a.w, a.y + a.h);
         let brief = self.air.session.as_ref().map(|s| s.brief.clone()).unwrap_or_default();
         let mut y = a.y;
@@ -812,6 +817,7 @@ impl App {
         put(&mut y, "", &brief, S::Bold, 2);
         y += 1;
         if let Some(f) = self.air_asked() {
+            let mut loss_warning_drawn = false;
             put(&mut y, "", &format!("Its move on {}", f.name), S::Accent, 2);
             put(&mut y, "", &format!("“{}”", f.why), S::Plain, 3);
             for w in f.what.split(", ") {
@@ -823,7 +829,12 @@ impl App {
                 put(&mut y, "", &format!("The same move changed {}: that goes back too.", f.also.join(", ")), S::Plain, 3);
             }
             if !f.with.is_empty() {
-                put(&mut y, "", f.with.trim_start_matches([' ', '·', ',']), S::Plain, 3);
+                let warning = f.with.trim_start_matches([' ', '·', ',']);
+                let wrapped = lines(warning, w as usize);
+                loss_warning_drawn = wrapped.len() <= usize::from(foot.saturating_sub(y).min(3))
+                    && wrapped.iter().all(|line| line.chars().count() <= w as usize
+                        && (!crate::canvas::film() || crate::canvas::scrub(line) == *line));
+                put(&mut y, "", warning, S::Plain, 3);
             }
             if let Some(n) = &f.note {
                 put(&mut y, "", &format!("Your note “{n}” is open again."), S::Plain, 2);
@@ -832,6 +843,7 @@ impl App {
             y += 1;
             put(&mut y, "", "Enter throws it out", S::Accent, 1);
             put(&mut y, "", "esc keeps it", S::Dim, 1);
+            self.air.loss_warning_drawn = loss_warning_drawn;
             return;
         }
         if self.air.done && !self.air.said.is_empty() {
@@ -1051,6 +1063,33 @@ mod tests {
         assert_eq!(a.p.as_ref().unwrap().head_id().unwrap(), head);
         assert!(a.air_gate(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)));
         assert_ne!(a.p.as_ref().unwrap().head_id().unwrap(), head);
+    }
+
+    #[test]
+    fn enter_waits_until_the_locked_title_warning_fits() {
+        let mut a = rejecting_app("locked-title-warning");
+        let p = a.p.clone().unwrap();
+        let seen = api::live_state(&p, 0).unwrap()["seen"].as_u64().unwrap();
+        api::live_edit(&p, &json!({"why": "last shot", "seen": seen, "ops": [{"op": "append_range", "asset": "a", "in": 0, "out": 12}]})).unwrap();
+        let t = p.head().unwrap();
+        a.frame = t.video().unwrap().clips.last().unwrap().at_ticks / t.frame_ticks();
+        let cut = p.commit(None, "edit", "human", |t| crate::words::add(t, &crate::words::Change {
+            text: Some("TITLE ON THE LAST SHOT".into()), frame: Some(a.frame + 1), frames: Some(2), ..Default::default()
+        })).unwrap();
+        a.t = Some(cut.clone());
+        assert!(a.air_gate(&KeyEvent::new(KeyCode::Char('X'), KeyModifiers::SHIFT)));
+        assert!(a.air_asked().is_some_and(Found::requires_full_warning));
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        let mut c = Canvas::new(100, 30);
+        a.text_air(&mut c, &cut, Rect { x: 0, y: 0, w: 10, h: 30 });
+        a.air_drawn();
+        assert!(a.air_gate(&enter));
+        assert_eq!(p.head_id().unwrap(), cut.revision_id);
+        a.text_air(&mut c, &cut, Rect { x: 0, y: 0, w: 50, h: 30 });
+        a.air_drawn();
+        assert!(a.air_gate(&enter));
+        assert!(p.head().unwrap().texts.is_empty());
+        assert_ne!(p.head_id().unwrap(), cut.revision_id);
     }
 
     #[test]

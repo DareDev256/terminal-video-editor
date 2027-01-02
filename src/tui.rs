@@ -965,6 +965,7 @@ impl App {
                         }
                         Event::Resize(..) => {
                             self.g = geometry();
+                            self.air.loss_warning_drawn = false;
                             self.prev = None;
                             self.player = None;
                             write!(self.out, "\x1b[2J")?;
@@ -2119,6 +2120,7 @@ impl App {
         let mut c = Canvas::new(w, h);
         // Only what this draw puts on screen can be pressed: not the buttons under the help, or in another view.
         self.transport.clear();
+        self.air.loss_warning_drawn = false;
         if w < 56 || h < 20 {
             c.text(1, 1, w, "Make the pane at least 56 x 20", S::Warn);
             if let Some(t) = &self.t {
