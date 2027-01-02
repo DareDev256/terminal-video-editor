@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.16.1 - 2027-01-02
+
+- Rejecting a move of the agent (`X` in a live session) no longer changes another clip, sound or title that you locked by hand. Where it would, tcpro says which one and changes nothing.
+- `Enter` throws the move out, no longer a second `X`: a key held down could count as the second press.
+- A title you locked goes with its shot only when the first press names it. Where that warning does not fit, tcpro asks for a larger pane first.
+- Undoing a split with a gap between its halves no longer shifts a locked clip or title. A sound you changed or locked apart from its picture stays when the picture is rejected.
+- A clip or title that stood in a gap or after the end goes back to where it was.
+- Known limits: with a locked clip or title on a split clip played at another speed, a reject refuses where it could have worked. A title in wide letters (Chinese, Japanese, emoji) can be cut off in the warning.
+
 ## 0.16.0 - 2027-01-02
 
 - In a live session `X` rejects any one move of the agent, not only its last. The first press shows its move on the clip under the playhead: the reason, old and new in point and length, and what else would go back. The second press throws out that move only. Later moves stay where they belong, and the agent is told not to make it again before it may go on. `u` brings it back, esc keeps it.
