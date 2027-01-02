@@ -673,7 +673,12 @@ mod tests {
             let b = Back::new(cut.clone(), (320, 180), ft, from, stride);
             let (mut now, mut seen, t0) = (from, vec![], Instant::now());
             while now > 0 {
-                assert!(t0.elapsed() < Duration::from_secs(20), "stands still at {now}");
+                if t0.elapsed() > Duration::from_secs(20) {
+                    // Seen on GitHub's virtual Mac only, twice. What the system's reader says at that moment tells why.
+                    let (void, t1) = (std::fs::File::create("/dev/null").unwrap(), Instant::now());
+                    let one = render(&cut, 320, 180, 0, 1, true, std::os::fd::AsRawFd::as_raw_fd(&void), |_| true);
+                    panic!("stands still at {now}, {} pictures seen; one picture asked for now: {one:?} after {:.1} s", seen.len(), t1.elapsed().as_secs_f64());
+                }
                 let Some((f, img)) = b.take((now - stride).max(0), now) else {
                     std::thread::sleep(Duration::from_millis(2));
                     continue;

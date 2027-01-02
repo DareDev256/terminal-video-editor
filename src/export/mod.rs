@@ -16,6 +16,11 @@ pub use render::{drawn, picture};
 pub fn media_origin_ticks(path: &std::path::Path) -> anyhow::Result<i64> {
     Ok(probe::probe(path)?.origin.mul(probe::Rat::new(crate::model::TICKS as i128, 1)).round())
 }
+
+/// Where the picture of a file ends, in ticks. None when it has none.
+pub fn picture_end(path: &Path) -> Option<i64> {
+    Some(probe::probe(path).ok()?.video_end?.mul(probe::Rat::new(crate::model::TICKS as i128, 1)).round())
+}
 #[cfg(test)]
 mod tests;
 

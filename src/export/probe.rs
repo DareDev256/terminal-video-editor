@@ -134,6 +134,8 @@ pub struct Timecode {
 pub struct Media {
     pub path: PathBuf,
     pub video: Option<Rat>,
+    /// Where the picture ends on the file's own clock: one can begin after the sound.
+    pub video_end: Option<Rat>,
     pub audio: Option<Rat>,
     pub fps: Rat,
     pub width: u32,
@@ -188,6 +190,7 @@ pub fn from_json(path: &Path, v: &Value) -> Result<Media> {
     let mut m = Media {
         path: path.to_path_buf(),
         video: video.and_then(|s| stream_duration(s, format)),
+        video_end: video.and_then(|s| Some(stream_duration(s, format)?.add(s["start_time"].as_str().and_then(Rat::decimal).unwrap_or(Rat::ZERO)))),
         audio: audio.and_then(|s| stream_duration(s, format)),
         fps,
         width,

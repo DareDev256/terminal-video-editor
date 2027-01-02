@@ -154,8 +154,13 @@ fn set(k: &str) -> Option<String> {
     std::env::var(k).ok().filter(|v| !v.is_empty())
 }
 
-fn tools() -> Vec<String> {
-    TOOLS.map(|t| format!("mcp__tcpro__{t}")).into()
+/// The tools of this session: one more where lines about how the person cuts are kept.
+fn may(p: &Project) -> Vec<&'static str> {
+    TOOLS.into_iter().chain(crate::taste::given(&p.events()).map(|_| "taste")).collect()
+}
+
+fn tools(p: &Project) -> Vec<String> {
+    may(p).into_iter().map(|t| format!("mcp__tcpro__{t}")).collect()
 }
 
 /// tcpro's own server, held to this one project.
@@ -169,7 +174,7 @@ fn args(p: &Project, kind: Kind, me: &std::path::Path, conversation: &str, again
             atomic(&p.dir.join(".vs/live-mcp.json"), json!({"mcpServers": {"tcpro": {"command": me, "args": ["mcp"], "env": server_env(p, kind)}}}).to_string().as_bytes())?;
             let mut v: Vec<OsString> = ["-p", "--output-format", "stream-json", "--verbose", "--strict-mcp-config", "--setting-sources", "", "--tools", "", "--permission-mode", "dontAsk"].map(OsString::from).into();
             v.extend(["--model".into(), set("TCPRO_LIVE_MODEL").unwrap_or_else(|| "opus".into()).into(), "--effort".into(), set("TCPRO_LIVE_EFFORT").unwrap_or_else(|| "low".into()).into()]);
-            v.extend(["--allowedTools".into(), tools().join(",").into()]);
+            v.extend(["--allowedTools".into(), tools(p).join(",").into()]);
             v.extend(["--mcp-config".into(), p.dir.join(".vs/live-mcp.json").into(), "--system-prompt".into(), RULES.into()]);
             v.extend([if again { "--resume".into() } else { "--session-id".into() }, conversation.into()]);
             v
@@ -192,7 +197,7 @@ fn args(p: &Project, kind: Kind, me: &std::path::Path, conversation: &str, again
             // Values are TOML; a JSON string is one.
             let q = |s: &std::ffi::OsStr| Value::String(s.to_string_lossy().into_owned()).to_string();
             let env = format!("{{VS_HOME={},TCPRO_AGENT={},TCPRO_ONLY={}}}", q(crate::store::home().as_os_str()), q(kind.name().as_ref()), q(p.dir.as_os_str()));
-            let list = Value::from(TOOLS.to_vec()).to_string();
+            let list = Value::from(may(p)).to_string();
             for c in [
                 "approval_policy=\"never\"".to_string(),
                 // Said again on every start: waking a conversation takes no --sandbox of its own.
@@ -230,7 +235,7 @@ fn args(p: &Project, kind: Kind, me: &std::path::Path, conversation: &str, again
             atomic(&d.join("mcp.json"), json!({"mcpServers": servers}).to_string().as_bytes())?;
             let mut v: Vec<OsString> = ["-p", "--mode", "json", "--approve", "--no-builtin-tools", "--no-extensions", "-e", "builtin:mcp", "--no-skills", "--no-context-files", "--no-prompt-templates", "--no-themes"].map(OsString::from).into();
             // Naming MCP tools here leaves out every other one, those of the person's own servers too.
-            v.extend(["--tools".into(), tools().join(",").into()]);
+            v.extend(["--tools".into(), tools(p).join(",").into()]);
             v.extend(["--system-prompt".into(), RULES.into(), "--session-id".into(), conversation.into()]);
             if let Some(m) = set("TCPRO_LIVE_MODEL") {
                 v.extend(["--model".into(), m.into()]);
@@ -262,6 +267,7 @@ fn doing(name: &str, input: &Value) -> Option<String> {
         "look" => "checking the cuts".into(),
         "run_checks" => "listening to the cuts".into(),
         "get_snapshot" => "reading the library".into(),
+        "taste" => "noting how you like it".into(),
         _ => return None,
     })
 }
@@ -372,7 +378,11 @@ fn start_as(p: &Project, brief: &str, kind: Kind, program: OsString) -> Result<A
     // From here on it is stopped with this, whatever goes wrong below.
     let mut a = Agent { kind, child, told, ended: None, _only: only };
     // The person's words go in as text, never as part of a command.
-    let task = format!("project: {}\nThe person wants: {brief}", p.dir.display());
+    let mut task = format!("project: {}\nThe person wants: {brief}", p.dir.display());
+    let before = crate::taste::brief(&p.events());
+    if !before.is_empty() {
+        task += &format!("\n\n{before}");
+    }
     let words = match (again, kind) {
         (true, _) => "The person pressed play. Call live_wait and go on from what it returns: their notes first, then carry them on, then whatever is left of the brief.".to_string(),
         // Codex takes no rules of its own on the command line, so they lead its first message.
@@ -516,6 +526,26 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(free(&p), "the agent's lock was still held 3 s after it ended");
+    }
+
+    #[test]
+    fn what_earlier_sessions_showed_goes_in_with_the_brief_and_only_with_it_the_tool_for_more() {
+        for kind in [Kind::Claude, Kind::Codex, Kind::Pi] {
+            for on in [true, false] {
+                let (p, program) = stage_as(kind, &format!("lines-{}-{on}", kind.name()), "true");
+                p.log("live_on", "r0001", "human", "a fight").unwrap();
+                if on {
+                    std::fs::write(p.dir.join("t.txt"), "keep wides short\n").unwrap();
+                    crate::taste::give(&p, Some(p.dir.join("t.txt"))).unwrap();
+                }
+                let _ = end(&mut start_as(&p, "a fight", kind, program).unwrap());
+                let read = |f: &str| std::fs::read_to_string(p.dir.join(f)).unwrap();
+                let (said, args) = (read("said"), read("args"));
+                assert!(said.contains("The person wants: a fight"), "{said}");
+                assert_eq!(said.contains("1. keep wides short"), on, "{said}");
+                assert_eq!((said.contains("taste"), args.contains("taste")), (on, on), "{kind:?}: switched off, there is no word of it");
+            }
+        }
     }
 
     #[test]

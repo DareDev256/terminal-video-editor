@@ -1,6 +1,7 @@
 //! A shot being made somewhere on this Mac, shown at the end of the main track while it forms, then landing there.
 use super::*;
 use crate::feed::{self, Made};
+use crate::paint::Ink;
 use crate::place::{self, Landed};
 use std::collections::HashSet;
 
@@ -227,7 +228,7 @@ impl App {
                 let want = |t: &mut strip::Thumbs, w: u32, h: u32| t.pic(strip::Want::Frame { path: path.clone(), ticks: 0, w: w / 2 * 2, h: h / 2 * 2 });
                 want(&mut self.thumbs, w, h)
             });
-            let slot = SLOT_FORM + i as u32;
+            let (slot, ink) = (SLOT_FORM + i as u32, self.look.ink());
             live.push(slot);
             let part = if m.state == "done" { 1.0 } else { m.progress.unwrap_or(0.0).clamp(0.0, 1.0) };
             let edge = (part * w as f64) as u32;
@@ -236,13 +237,14 @@ impl App {
                 continue;
             }
             let key = format!("form{id}{:?}{w}x{h}|{edge}|{}|{}", m.stamp, frame.is_some(), m.progress.is_some());
-            self.pics.show(&mut self.out, slot, &key, area, 1, || Some(picture(w, h, edge, m.progress.is_some(), frame.as_deref())))?;
+            self.pics.show(&mut self.out, slot, &key, area, 1, || Some(picture(w, h, edge, m.progress.is_some(), frame.as_deref(), ink)))?;
         }
         Ok(())
     }
 }
 
-fn picture(w: u32, h: u32, edge: u32, counted: bool, frame: Option<&media::Image>) -> media::Image {
+fn picture(w: u32, h: u32, edge: u32, counted: bool, frame: Option<&media::Image>, ink: &Ink) -> media::Image {
+    let [made, unmade, ground] = ink.making;
     let mut rgba = Vec::with_capacity((w * h * 4) as usize);
     let bar = (h / 14).clamp(3, 8);
     for y in 0..h {
@@ -251,11 +253,11 @@ fn picture(w: u32, h: u32, edge: u32, counted: bool, frame: Option<&media::Image
             let dash = (x + y) / 6 % 2 == 0;
             let done = x < edge;
             let px = if y >= h - bar {
-                if done { [212, 255, 0] } else { [58, 62, 40] }
+                if done { made } else { unmade }
             } else if border && dash {
-                [212, 255, 0]
+                made
             } else {
-                let mut px = [22, 24, 28];
+                let mut px = ground;
                 if let Some(f) = frame.filter(|f| f.w > 0 && f.h > 0) {
                     let i = ((y * f.h / h).min(f.h - 1) * f.w + (x * f.w / w).min(f.w - 1)) as usize * 4;
                     if let Some(s) = f.rgba.get(i..i + 3) {
@@ -264,7 +266,7 @@ fn picture(w: u32, h: u32, edge: u32, counted: bool, frame: Option<&media::Image
                         px = [0, 1, 2].map(|n| (s[n] as u32 * k / 10) as u8);
                     }
                 }
-                if counted && edge > 0 && edge < w && x.abs_diff(edge) < 2 { [212, 255, 0] } else { px }
+                if counted && edge > 0 && edge < w && x.abs_diff(edge) < 2 { made } else { px }
             };
             rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
         }

@@ -55,6 +55,9 @@ impl App {
             "live_hold" => "paused".into(),
             "live_play" => "pressed play".into(),
             "live_off" => "ended the live session".into(),
+            crate::taste::LINE => format!("wrote down how you like it: {}", crate::taste::told(e)),
+            crate::taste::STRUCK => format!("took out a line about how you cut: {}", e.detail),
+            crate::taste::BACK => format!("put a line about how you cut back in: {}", e.detail),
             crate::session::FIXED => format!("{}", e.detail),
             "edit" if e.why.is_some() => format!("{} · {}", e.why.as_deref().unwrap_or(""), name(&e.detail)),
             "created" => format!("started {}", e.detail),
@@ -174,7 +177,7 @@ impl App {
             let (m, s) = mark(by, ascii);
             c.text(1 + shift, row, 3, m, s);
             let on = n == self.act_sel;
-            let style = if fresh.is_some() { S::AccentFill } else if on { S::Select } else { S::Plain };
+            let style = if fresh.is_some() { S::Flash } else if on { S::Select } else { S::Plain };
             let room = w.saturating_sub(5 + 11 + shift) as usize;
             c.fill(Rect { x: 5 + shift, y: row, w: w.saturating_sub(6 + shift), h: 1 }, style);
             c.text(5 + shift, row, w, &strip::shorten(what, room), style);

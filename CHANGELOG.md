@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.17.0 - 2027-01-02
+
+- It remembers how you cut. When a live session ends, or you leave it, tcpro writes down in a few plain lines what you did to the agent's cut: clips you trimmed or took out by hand, moves you threw out or took back, notes. The next session gets those lines with the brief, so you need not say it again. Asked for by a reader on Reddit.
+- The lines are yours. `,` then `6` shows them, `x` takes a wrong one out, `o` switches it all off. They are in a text file you can write in yourself: `tcpro taste` prints it, `--taste FILE` keeps another set, `--taste off` leaves it out of one session. What you wrote yourself goes only by your own hand, and a line of tcpro's that you change is yours from then on.
+- The agent may put a name to what you did, but it has to say which of those things it means, and tcpro does the counting.
+- A second look, platinum: clips like dark glass, what you picked in solid platinum, and red only for the playhead and for what waits for you. `,` then `5`, or `--look platinum`. Lime stays the default, and neither draws slower than before.
+- A terminal with only 256 colours gets the nearest of them.
+- Fixed: space and ctrl-e did nothing in a live session while Settings or the list of keys was open. Fixed: Settings and the list of renders could open under the picture. Fixed: a clip flying to its place on the timeline was sent to the terminal again on every frame. Fixed: opened on the last frame of a slowed clip, it said "no picture at that time". Fixed: in a small window the list of keys ran off the bottom; it comes in pages now, `?` again for the next.
+
 ## 0.16.1 - 2027-01-02
 
 - Rejecting a move of the agent (`X` in a live session) no longer changes another clip, sound or title that you locked by hand. Where it would, tcpro says which one and changes nothing.

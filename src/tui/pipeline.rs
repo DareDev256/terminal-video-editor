@@ -95,7 +95,7 @@ impl App {
             hot: !self.pending.is_empty(),
             pictures: vec![],
             total: 0,
-            words: self.pending.iter().rev().take(2).map(|e| (format!("{} · press p, then v to compare", e.detail), S::Accent)).collect(),
+            words: self.pending.iter().rev().take(2).map(|e| (format!("{} · press p, then v to compare", e.detail), S::Hot)).collect(),
         };
         let export = Stage {
             name: "Export",
@@ -116,8 +116,8 @@ impl App {
                 break;
             }
             let lit = s.hot || s.total > 0 || !s.words.is_empty();
-            c.set(1, y, if s.hot { '●' } else if lit { '◉' } else { '○' }, if s.hot { S::Accent } else if lit { S::Bold } else { S::Dim });
-            c.text(3, y, LEFT - 4, s.name, if s.hot { S::Accent } else if lit { S::Bold } else { S::Dim });
+            c.set(1, y, if s.hot { '●' } else if lit { '◉' } else { '○' }, if s.hot { S::Hot } else if lit { S::Bold } else { S::Dim });
+            c.text(3, y, LEFT - 4, s.name, if s.hot { S::Hot } else if lit { S::Bold } else { S::Dim });
             if tall > 1 {
                 c.text(3, y + 1, LEFT - 4, &s.count, S::Dim);
             } else if s.words.is_empty() {

@@ -5,6 +5,7 @@ use crate::agent::{self, Agent};
 use crate::reject::{self, Found, Thing};
 use crate::session::{self, Session};
 use crate::store::Event;
+use crate::taste;
 
 const SLOT_TAG: u32 = 433;
 const SLOT_STEM: u32 = 434;
@@ -21,6 +22,8 @@ const READ: f64 = 2.6;
 #[derive(Default)]
 pub(super) struct OnAir {
     pub session: Option<Session>,
+    /// how many lines about how the person cuts it goes by
+    pub(super) lines: usize,
     /// the editor started it, so it wakes and stops it
     mine: bool,
     agent: Option<Agent>,
@@ -226,10 +229,13 @@ impl App {
         self.air = OnAir::default();
         let Some(p) = self.p.clone() else { return };
         self.air.read = self.log.last().map_or(0, |e| e.seq);
-        self.air.session = session::of(&self.log);
+        self.air_state();
         if !self.air.on() {
             return;
         }
+        // What was switched or struck since it was left holds for it too.
+        let caught = taste::catch_up(&p);
+        self.air_read();
         (self.unsent, self.deadline) = (None, None);
         self.air.mine = agent::enlisted(&p) && agent::free(&p);
         self.air.who = if self.air.mine { agent::kind(&p).name().into() } else { self.log.iter().rev().find(|e| e.actor == "agent").and_then(|e| e.who.clone()).unwrap_or_else(|| "agent".into()) };
@@ -243,6 +249,9 @@ impl App {
             } else {
                 self.air_wake();
             }
+        }
+        if let Err(e) = caught {
+            self.fail(format!("It goes on with the lines about how you cut that it has: {e:#}"));
         }
     }
 
@@ -305,6 +314,10 @@ impl App {
         if let (true, Some(p)) = (was, &self.p) {
             let _ = session::hold(p);
         }
+        // Many never end one; they close it. What it said about them is kept all the same.
+        if let (true, Some(p)) = (self.air.on(), &self.p) {
+            self.learned = taste::leave(p).map(|l| l.len()).map_err(|e| format!("{e:#}"));
+        }
         self.air = OnAir::default();
         was
     }
@@ -329,11 +342,17 @@ impl App {
         self.fail(format!("{why} · space tries again"));
     }
 
+    /// What the log says of the session.
+    pub(super) fn air_state(&mut self) {
+        self.air.session = session::of(&self.log);
+        self.air.lines = taste::given(&self.log).map_or(0, |g| g.lines.len());
+    }
+
     /// Read the log again now, and not at the next poll.
     fn air_read(&mut self) {
         let Some(p) = self.p.clone() else { return };
         self.take_log(p.events());
-        self.air.session = session::of(&self.log);
+        self.air_state();
     }
 
     /// The picture freezes and the agent stops. The move it may just have saved is taken in under the same picture.
@@ -389,6 +408,14 @@ impl App {
         true
     }
 
+    /// The keys that stop the agent and end the session work from under a panel too: it closes, and they do what they do.
+    /// With the agent stopped already, space would set it going from behind what they are reading.
+    pub(super) fn air_brake(&self, k: &KeyEvent) -> bool {
+        let stop = k.code == KeyCode::Char(' ') && self.air.running();
+        let end = k.code == KeyCode::Char('e') && k.modifiers.contains(KeyModifiers::CONTROL);
+        self.air.on() && self.view == View::Cut && k.kind != KeyEventKind::Release && (stop || end)
+    }
+
     /// Before a key acts on the cut: stop the agent first when the key would look at or change something.
     pub(super) fn air_gate(&mut self, k: &KeyEvent) -> bool {
         if !self.air.on() {
@@ -436,8 +463,19 @@ impl App {
                 self.air_read();
                 self.air = OnAir::default();
                 self.say("The live session is over. This is an ordinary cut now, and it stays yours");
+                self.air_learn(&p);
             }
             Err(e) => self.fail(e),
+        }
+    }
+
+    /// What the session said about the person, shown to them with the key that takes a line out again.
+    fn air_learn(&mut self, p: &Project) {
+        match taste::leave(p) {
+            // Open when a session ends from outside, it shows what is in the file now.
+            Ok(new) if !new.is_empty() || self.taste.is_some() => self.open_taste(&new),
+            Ok(_) => {}
+            Err(e) => self.fail(format!("The session is over, but what it said about your cutting was not kept: {e:#}")),
         }
     }
 
@@ -590,7 +628,7 @@ impl App {
     /// Take in what the log says since the last time: the agent's reasons, and whether it is held.
     fn air_take(&mut self, p: &Project) {
         self.take_log(p.events());
-        self.air.session = session::of(&self.log);
+        self.air_state();
         let fresh: Vec<Event> = self.log.iter().filter(|e| e.seq > self.air.read).cloned().collect();
         self.air.read = self.log.last().map_or(self.air.read, |e| e.seq);
         if let Some(w) = fresh.iter().rev().find(|e| e.actor == "agent").and_then(|e| e.who.clone()) {
@@ -622,6 +660,9 @@ impl App {
                 self.air_stay_on();
                 self.air = OnAir::default();
                 self.say("The live session is over. The cut is yours");
+                if self.taste.is_some() || (!self.busy() && self.view == View::Cut && self.lib.is_none() && !self.help && !self.settings) {
+                    self.air_learn(&p);
+                }
                 return true;
             }
             if self.air.held() && !was {
@@ -736,13 +777,14 @@ impl App {
             return Ok(());
         }
         let (name, note, say, still) = self.air_words();
-        let colour = if still { [104, 104, 112, 255] } else { brand(&self.air.who) };
+        let ink = self.look.ink();
+        let colour = if still { ink.still } else { ink.plate.unwrap_or_else(|| brand(&self.air.who)) };
         let row = self.lane.0 - 1;
         let unroll = if still || !self.motion_on || self.pics.inline { 1.0 } else { extra::ease(age / UNROLL) };
         let most = (g.cols as u32 - 2) * g.cw;
         let steps = (unroll * 24.0).round() as u32;
         let key = format!("tag{name}|{note}|{say}|{still}|{steps}|{}x{}|{most}", g.cw, g.ch);
-        let img = pill(&name, &note, &say, colour, g.ch, most, unroll);
+        let img = pill(&name, &note, &say, colour, g.ch, most, unroll, ink.tag);
         let cols = img.w.div_ceil(g.cw) as u16;
         // It keeps its natural size: the picture is made as wide as whole cells.
         let img = widen(img, cols as u32 * g.cw);
@@ -815,6 +857,11 @@ impl App {
             }
         };
         put(&mut y, "", &brief, S::Bold, 2);
+        if self.air.lines > 0 {
+            let n = self.air.lines;
+            let (s, it) = if n == 1 { ("", "it") } else { ("s", "them") };
+            put(&mut y, "", &format!("with {n} line{s} about how you cut · , then 6 shows {it}"), S::Dim, 2);
+        }
         y += 1;
         if let Some(f) = self.air_asked() {
             let mut loss_warning_drawn = false;
@@ -841,7 +888,7 @@ impl App {
             }
             put(&mut y, "", &match f.stay { 1 => "The other clip stays.".to_string(), n => format!("The other {n} clips stay.") }, S::Plain, 1);
             y += 1;
-            put(&mut y, "", "Enter throws it out", S::Accent, 1);
+            put(&mut y, "", "Enter throws it out", S::Hot, 1);
             put(&mut y, "", "esc keeps it", S::Dim, 1);
             self.air.loss_warning_drawn = loss_warning_drawn;
             return;
@@ -852,7 +899,7 @@ impl App {
         }
         for n in t.notes.iter().rev().take(4) {
             let open = n.state == "open";
-            put(&mut y, if open { "◆" } else { "✓" }, &n.body, if open { S::Accent } else { S::Plain }, 2);
+            put(&mut y, if open { "◆" } else { "✓" }, &n.body, if open { S::Hot } else { S::Plain }, 2);
             let moves = self.log.iter().filter(|e| e.kind == "edit" && e.note.as_ref() == Some(&n.id)).count();
             let what = match (open, moves) {
                 (true, 0) => "fixed first, when you press play".to_string(),
@@ -875,6 +922,7 @@ impl App {
                 (_, "human", "edit") if reject::rejected(e).is_some() => put(&mut y, "☺", &format!("you rejected {}", e.detail.split(" · ").next().and_then(|d| d.split_once(": ")).map_or("one", |d| d.1)), S::Dim, 2),
                 (_, "human", "edit") if e.detail.starts_with("undid") => put(&mut y, "☺", "you took one back", S::Dim, 1),
                 (_, "human", "edit") => put(&mut y, "☺", "you cut by hand", S::Dim, 1),
+                (_, _, taste::LINE) => put(&mut y, "☺", &format!("learned: {}", taste::told(e)), S::Dim, 2),
                 _ => {}
             }
         }
@@ -892,9 +940,9 @@ impl App {
             } else if let Some(f) = self.air_asked() {
                 (" ▶ Go on      space  ", true, format!("Enter throws out “{}” · {} · esc keeps it", f.why, f.what))
             } else if self.air.running() {
-                (" ▮▮ Stop here  space ", true, format!("X rejects the move here · U its last one{locked}   ? keys · {}", s.brief))
+                (" ▮▮ Stop here  space ", true, format!("X then Enter rejects a move · U its last one{locked}   ? keys · {}", s.brief))
             } else if self.air.held() {
-                (" ▶ Go on      space  ", true, format!("n note here · X rejects its move here · u undo{locked}   ? keys · ctrl-e ends"))
+                (" ▶ Go on      space  ", true, format!("n note · X then Enter rejects its move · u undo{locked}   ? keys · ctrl-e ends"))
             } else if self.player.is_some() {
                 (" ▮▮ Pause      space ", false, format!("n note or X reject, then space: it goes on{locked}   ? keys · ctrl-e ends"))
             } else {
@@ -916,18 +964,27 @@ impl App {
     }
 }
 
-/// Broken at the words.
-fn lines(text: &str, w: usize) -> Vec<String> {
+/// Broken at the words; one that is longer than a line (a file's name) fills this one and goes on in the next.
+pub(super) fn lines(text: &str, w: usize) -> Vec<String> {
     let mut out = vec![String::new()];
     for word in text.split_whitespace() {
-        let last = out.last_mut().unwrap();
-        if last.is_empty() {
-            *last = word.into();
-        } else if last.chars().count() + 1 + word.chars().count() <= w {
-            last.push(' ');
-            last.push_str(word);
-        } else {
-            out.push(word.into());
+        let mut rest: Vec<char> = word.chars().collect();
+        loop {
+            let last = out.last_mut().unwrap();
+            let have = last.chars().count();
+            let room = w.saturating_sub(if have > 0 { have + 1 } else { 0 });
+            if have > 0 && (rest.len() <= room || rest.len() > w && room > 0) {
+                last.push(' ');
+            } else if have > 0 {
+                out.push(String::new());
+                continue;
+            }
+            let n = rest.len().min(room.max(1));
+            last.extend(rest.drain(..n));
+            if rest.is_empty() {
+                break;
+            }
+            out.push(String::new());
         }
     }
     out
@@ -962,7 +1019,8 @@ fn stem(cw: u32, h: u32, top: u32, c: [u8; 4]) -> media::Image {
 }
 
 /// The tag: the name on the agent's colour, then what it does on near-black, as one rounded shape.
-fn pill(name: &str, note: &str, say: &str, colour: [u8; 4], h: u32, most: u32, open: f64) -> media::Image {
+#[allow(clippy::too_many_arguments)]
+fn pill(name: &str, note: &str, say: &str, colour: [u8; 4], h: u32, most: u32, open: f64, [named, ground, noted, words]: [[u8; 3]; 4]) -> media::Image {
     let px = (h as f32 * 0.62).max(9.0);
     let pad = (h as f32 * 0.36).round();
     let wide = |s: &str| crate::words::width(s, px);
@@ -988,13 +1046,13 @@ fn pill(name: &str, note: &str, say: &str, colour: [u8; 4], h: u32, most: u32, o
             let dx = (r - fx).max(fx - (w as f32 - r)).max(0.0);
             let dy = (r - fy).max(fy - (h as f32 - r)).max(0.0);
             let a = (r - (dx * dx + dy * dy).sqrt() + 0.5).clamp(0.0, 1.0);
-            let c = if (x as f32) < name_w { colour } else { [30, 30, 34, 255] };
+            let c = if (x as f32) < name_w { [colour[0], colour[1], colour[2]] } else { ground };
             img.rgba[((y * w + x) * 4) as usize..][..4].copy_from_slice(&[c[0], c[1], c[2], (a * 255.0) as u8]);
         }
     }
-    crate::words::write(&mut img, name, pad, px, [255, 255, 255]);
-    let x = crate::words::write(&mut img, note, name_w + pad, px, [214, 255, 46]);
-    crate::words::write(&mut img, &say, x + gap, px, [232, 232, 236]);
+    crate::words::write(&mut img, name, pad, px, named);
+    let x = crate::words::write(&mut img, note, name_w + pad, px, noted);
+    crate::words::write(&mut img, &say, x + gap, px, words);
     img
 }
 
@@ -1192,10 +1250,20 @@ mod tests {
     }
 
     #[test]
+    fn words_are_kept_whole_and_a_name_longer_than_the_line_goes_on_in_the_next() {
+        assert_eq!(lines("cut on the  first kick", 10), ["cut on the", "first kick"]);
+        assert_eq!(lines("", 10), [""]);
+        assert_eq!(lines("in a_name_of_twenty_two here", 10), ["in a_name_", "of_twenty_", "two here"]);
+        assert_eq!(lines("exactly_10 exactly_10", 10), ["exactly_10", "exactly_10"]);
+        assert_eq!(lines("exactly_10 eleven_long", 10), ["exactly_10", "eleven_lon", "g"]);
+        assert_eq!(lines("ab c", 1), ["a", "b", "c"]);
+    }
+
+    #[test]
     fn the_tag_keeps_the_note_and_shortens_the_reason() {
-        let full = pill("Claude", "your note: “too slow”", "tighter so the hit lands", brand("claude"), 34, 4000, 1.0);
-        let tight = pill("Claude", "your note: “too slow”", "tighter so the hit lands", brand("claude"), 34, full.w - 60, 1.0);
-        assert!(tight.w <= full.w - 60 && tight.w > pill("Claude", "your note: “too slow”", "", brand("claude"), 34, 4000, 1.0).w);
-        assert_eq!(pill("Claude", "", "x", brand("claude"), 34, 4000, 0.0).w, pill("Claude", "", "", brand("claude"), 34, 4000, 1.0).w);
+        let full = pill("Claude", "your note: “too slow”", "tighter so the hit lands", brand("claude"), 34, 4000, 1.0, Look::Platinum.ink().tag);
+        let tight = pill("Claude", "your note: “too slow”", "tighter so the hit lands", brand("claude"), 34, full.w - 60, 1.0, Look::Platinum.ink().tag);
+        assert!(tight.w <= full.w - 60 && tight.w > pill("Claude", "your note: “too slow”", "", brand("claude"), 34, 4000, 1.0, Look::Platinum.ink().tag).w);
+        assert_eq!(pill("Claude", "", "x", brand("claude"), 34, 4000, 0.0, Look::Platinum.ink().tag).w, pill("Claude", "", "", brand("claude"), 34, 4000, 1.0, Look::Platinum.ink().tag).w);
     }
 }

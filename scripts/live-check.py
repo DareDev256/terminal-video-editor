@@ -3,15 +3,19 @@
 
 What is recorded is the program's own output, drawn by this script (text and in-band pictures). It is not a recording of
 a real terminal window, and it has no sound. Pictures come through shared memory, as in Rex.
+An OUT that does not end in .mp4 records no film, only the shots. LIVE_CHECK_SCALE=2 draws everything twice as large, as on
+a screen with two pixels to the point.
 usage: live-check.py BINARY OUT.mp4 COLSxROWS PROJECT 'step' ... -- program args
 steps: until:EXPR (over clips, seconds, held, notes, moves, ev, head, over, ends; 400 s at most)   wait:SECONDS   key:NAME or key:x
        text:WORDS   shot:NAME (a PNG beside OUT)   sh:COMMAND   check:EXPR (the run fails when it is false)
        need:EXPR (as check, and the run ends there when it is false)
+       clip:EXPR (the playhead goes to the start of that clip of the main track, counted from 0)
 """
 import base64, codecs, ctypes, fcntl, io, json, mmap, os, pty, re, select, struct, subprocess, sys, termios, time
 from PIL import Image, ImageDraw, ImageFont
 
-CW, CH = 10, 21
+K = int(os.environ.get("LIVE_CHECK_SCALE", "1"))
+CW, CH = 10 * K, 21 * K
 binary, out, size, project, *rest = sys.argv[1:]
 cut = rest.index("--")
 steps, args = rest[:cut], rest[cut + 1:]
@@ -26,10 +30,10 @@ if pid == 0:
     os.execv(binary, [binary, *args])
 fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, cols * CW, rows * CH))
 
-FONT = ImageFont.truetype("/System/Library/Fonts/Menlo.ttc", 16)
-BOLD = ImageFont.truetype("/System/Library/Fonts/Menlo.ttc", 16, index=1)
-WIDE = ImageFont.truetype("/System/Library/Fonts/Apple Symbols.ttf", 17)
-STAR = ImageFont.truetype("/System/Library/Fonts/ZapfDingbats.ttf", 15)
+FONT = ImageFont.truetype("/System/Library/Fonts/Menlo.ttc", 16 * K)
+BOLD = ImageFont.truetype("/System/Library/Fonts/Menlo.ttc", 16 * K, index=1)
+WIDE = ImageFont.truetype("/System/Library/Fonts/Apple Symbols.ttf", 17 * K)
+STAR = ImageFont.truetype("/System/Library/Fonts/ZapfDingbats.ttf", 15 * K)
 BLANK = (" ", (220, 220, 220), None, False)
 grid = [[BLANK] * cols for _ in range(rows)]
 paper = Image.new("RGB", (cols * CW, rows * CH), (0, 0, 0))
@@ -160,10 +164,25 @@ def tile(cell):
         d = ImageDraw.Draw(t)
         if ch == "█":
             d.rectangle((0, 0, CW, CH), fill=f)
+        elif ch in "│┌┐└┘╭╮╰╯├┤":
+            m, n, e = CW // 2, CH // 2, K - 1
+            if ch in "│├┤" or ch in "└┘╰╯":
+                d.rectangle((m, 0, m + e, n), fill=f)
+            if ch in "│├┤" or ch in "┌┐╭╮":
+                d.rectangle((m, n, m + e, CH), fill=f)
+            if ch in "┌└├╭╰":
+                d.rectangle((m, n, CW, n + e), fill=f)
+            if ch in "┐┘┤╮╯":
+                d.rectangle((0, n, m, n + e), fill=f)
+        elif ch in "▏▌░":
+            d.rectangle((0, 0, {"▏": K, "▌": CW // 2 - 1}.get(ch, CW), CH), fill=tuple(int(v * 0.3) for v in f) if ch == "░" else f)
         elif ch in "─━":
-            d.rectangle((0, CH // 2 - (ch == "━"), CW, CH // 2 + (ch == "━")), fill=f)
+            d.rectangle((0, CH // 2 - K * (ch == "━"), CW, CH // 2 + K * (ch == "━") + K - 1), fill=f)
+        elif ch in "☺⋈◌⬡":
+            small = WIDE.font_variant(size=int(WIDE.size * min(1, CW / WIDE.getlength(ch))))
+            d.text((CW / 2, CH / 2), ch, font=small, fill=f, anchor="mm")
         elif ch != " ":
-            d.text((0, 1), ch, font=STAR if ch in "✻✓" else WIDE if ch in "☺⋈◌" else BOLD if strong else FONT, fill=f)
+            d.text((0, K), ch, font=STAR if ch in "✻✓✦" else BOLD if strong else FONT, fill=f)
         tiles[cell] = t
     return t
 
@@ -183,7 +202,8 @@ def picture():
     return im
 
 
-enc = subprocess.Popen(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{cols*CW}x{rows*CH}", "-r", str(FPS), "-i", "-", "-vf", "crop=trunc(iw/2)*2:trunc(ih/2)*2", "-c:v", "h264_videotoolbox", "-b:v", "9M", "-pix_fmt", "yuv420p", out], stdin=subprocess.PIPE)
+film = out.endswith(".mp4")
+enc = film and subprocess.Popen(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{cols*CW}x{rows*CH}", "-r", str(FPS), "-i", "-", "-vf", "crop=trunc(iw/2)*2:trunc(ih/2)*2", "-c:v", "h264_videotoolbox", "-b:v", "9M", "-pix_fmt", "yuv420p", out], stdin=subprocess.PIPE)
 start, written, last, alive = time.time(), 0, None, True
 
 
@@ -199,12 +219,12 @@ def pump(secs):
         now = time.time()
         due = start + written / FPS
         if now >= due:
-            if dirty or last is None:
+            if film and (dirty or last is None):
                 last, dirty = picture().tobytes(), False
                 slow.append(("draw", round(time.time() - now, 3), round(now - start, 2)))
             n = max(1, int((time.time() - start) * FPS) - written + 1)
             t0 = time.time()
-            for _ in range(n):
+            for _ in range(n if film else 0):
                 enc.stdin.write(last)
             slow.append(("encode", round(time.time() - t0, 3), round(t0 - start, 2)))
             written += n
@@ -242,7 +262,7 @@ def state():
             "seconds": max([c["at_ticks"] + c["duration_ticks"] for c in main], default=0) / 240000}
 
 
-KEYS = {"space": " ", "enter": "\r", "esc": "\x1b", "left": "\x1b[D", "right": "\x1b[C", "up": "\x1b[A", "down": "\x1b[B", "tab": "\t", "ctrl-c": "\x03", "ctrl-e": "\x05", "delete": "\x1b[3~"}
+KEYS = {"space": " ", "enter": "\r", "esc": "\x1b", "left": "\x1b[D", "right": "\x1b[C", "up": "\x1b[A", "down": "\x1b[B", "tab": "\t", "ctrl-c": "\x03", "ctrl-e": "\x05", "delete": "\x1b[3~", "home": "\x1b[H"}
 bad = 0
 for s in steps:
     verb, _, what = s.partition(":")
@@ -264,6 +284,12 @@ for s in steps:
     elif verb == "key":
         os.write(fd, KEYS.get(what, what).encode())
         pump(0.12)
+    elif verb == "clip":
+        n = int(eval(what, state()))
+        print(f"         clip {n + 1}: {state()['main'][n]['name']}", flush=True)
+        for k in ["home"] + ["down"] * n:
+            os.write(fd, KEYS[k].encode())
+            pump(0.15)
     elif verb == "text":
         for ch in what:
             os.write(fd, ch.encode())
@@ -288,11 +314,12 @@ for s in steps:
 if alive:
     os.write(fd, b"\x03")
     pump(1.5)
-enc.stdin.close()
-enc.wait()
+if film:
+    enc.stdin.close()
+    enc.wait()
 for kind in ("draw", "encode", "read", "silence"):
     v = sorted((x[1:] for x in slow if x[0] == kind), reverse=True)
     if v:
         print(f"{kind}: {len(v)} times, middle {v[len(v)//2][0]} s, slowest {v[:4]}")
-print(f"{written/FPS:.1f} s of film in {out}")
+print(f"{written/FPS:.1f} s of film in {out}" if film else "no film asked for")
 sys.exit(1 if bad else 0)

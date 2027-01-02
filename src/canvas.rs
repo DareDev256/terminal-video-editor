@@ -1,8 +1,9 @@
 //! A cell grid. Only changed rows are written, so resizing and redraws never scroll the pictures.
 use crate::gfx::Rect;
+use crate::paint::{self, Depth, Look};
 use std::io::Write;
 
-#[derive(Clone, Copy, PartialEq, Default)]
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
 pub enum S {
     #[default]
     Plain,
@@ -10,10 +11,13 @@ pub enum S {
     Bold,
     Accent,
     AccentFill,
+    /// What wants the person: open notes, a proposal, a new render; and the same for a moment as a whole row.
+    Hot,
+    Flash,
     /// Title bars of a clip: main picture, and picture on top.
     Clip,
     Over,
-    /// A spoken line's block, tinted by who speaks (see `strip::TONES`).
+    /// A spoken line's block, tinted by who speaks.
     Voice(u8),
     /// The dark gap at the left edge of a title bar.
     ClipGap,
@@ -38,49 +42,11 @@ pub enum S {
     Rule,
     Ver,
     VerFill,
+    /// On those screens: a key's name or a bar as it fills, and an error.
+    Key,
+    Fault,
     /// A quiet label chip on the ground (BEFORE).
     Chip,
-}
-
-fn sgr(s: S) -> &'static str {
-    match s {
-        S::Plain => "0",
-        S::Dim => "0;38;2;128;128;128",
-        S::Bold => "0;1",
-        S::Accent => "0;1;38;2;214;255;46",
-        S::AccentFill => "0;1;38;2;0;0;0;48;2;214;255;46",
-        S::Clip => "0;38;2;240;246;255;48;2;44;86;142",
-        S::Over => "0;38;2;244;236;255;48;2;96;62;146",
-        S::ClipGap => "0;38;2;24;24;28;48;2;44;86;142",
-        S::OverGap => "0;38;2;24;24;28;48;2;96;62;146",
-        S::VoiceGap(0) => "0;38;2;36;36;46;48;2;16;78;58",
-        S::VoiceGap(1) => "0;38;2;36;36;46;48;2;70;52;118",
-        S::VoiceGap(2) => "0;38;2;36;36;46;48;2;100;68;22",
-        S::VoiceGap(_) => "0;38;2;36;36;46;48;2;20;76;100",
-        S::Voice(0) => "0;38;2;214;255;234;48;2;16;78;58",
-        S::Voice(1) => "0;38;2;236;228;255;48;2;70;52;118",
-        S::Voice(2) => "0;38;2;255;236;206;48;2;100;68;22",
-        S::Voice(_) => "0;38;2;214;244;255;48;2;20;76;100",
-        S::Picked => "0;1;38;2;0;0;0;48;2;244;244;248",
-        S::Bed => "0;48;2;36;36;46",
-        S::Tick => "0;38;2;84;84;90",
-        S::Track => "0;38;2;178;178;188;48;2;50;50;60",
-        S::TrackMain => "0;1;38;2;214;255;46;48;2;62;62;76",
-        S::Select => "0;1;38;2;0;0;0;48;2;255;255;255",
-        S::Warn => "0;1;38;2;255;110;80",
-        S::Brand(0) => "0;1;38;2;255;255;255;48;2;204;98;64",
-        S::Brand(1) => "0;1;38;2;255;255;255;48;2;16;140;108",
-        S::Brand(2) => "0;1;38;2;255;255;255;48;2;52;110;220",
-        S::Brand(3) => "0;1;38;2;255;255;255;48;2;110;110;124",
-        S::Brand(_) => "0;1;38;2;20;20;24;48;2;232;232;238",
-        S::Ground => "0;38;2;196;196;204;48;2;13;13;15",
-        S::Ink => "0;1;38;2;244;244;247;48;2;13;13;15",
-        S::Mute => "0;38;2;122;122;132;48;2;13;13;15",
-        S::Rule => "0;38;2;50;50;58;48;2;13;13;15",
-        S::Ver => "0;1;38;2;209;56;26;48;2;13;13;15",
-        S::VerFill => "0;1;38;2;255;255;255;48;2;209;56;26",
-        S::Chip => "0;1;38;2;214;214;222;48;2;44;44;52",
-    }
 }
 
 #[derive(Clone, PartialEq)]
@@ -119,12 +85,14 @@ pub(crate) fn scrub(t: &str) -> String {
 pub struct Canvas {
     pub w: u16,
     pub h: u16,
+    pub look: Look,
+    pub depth: Depth,
     cells: Vec<Cell>,
 }
 
 impl Canvas {
     pub fn new(w: u16, h: u16) -> Self {
-        Self { w, h, cells: vec![Cell { c: ' ', s: S::Plain }; w as usize * h as usize] }
+        Self { w, h, look: Look::default(), depth: Depth::default(), cells: vec![Cell { c: ' ', s: S::Plain }; w as usize * h as usize] }
     }
     pub fn set(&mut self, x: u16, y: u16, c: char, s: S) {
         if x < self.w && y < self.h {
@@ -175,26 +143,41 @@ impl Canvas {
         self.set(r.x, y1, '└', s);
         self.set(x1, y1, '┘', s);
     }
+    /// Only the rows that differ from what is on screen, in one piece. Another look differs everywhere.
     pub fn flush(&self, out: &mut impl Write, old: Option<&Canvas>) -> std::io::Result<()> {
         let w = self.w as usize;
+        let old = old.filter(|o| o.w == self.w && o.h == self.h && o.look == self.look);
+        let mut all = String::new();
         for y in 0..self.h as usize {
             let row = &self.cells[y * w..(y + 1) * w];
-            if let Some(o) = old {
-                if o.w == self.w && o.h == self.h && o.cells[y * w..(y + 1) * w] == *row {
-                    continue;
-                }
+            if old.is_some_and(|o| o.cells[y * w..(y + 1) * w] == *row) {
+                continue;
             }
-            write!(out, "\x1b[{};1H", y + 1)?;
-            let mut cur = None;
+            all.push_str(&format!("\x1b[{};1H", y + 1));
+            let (mut style, mut sent) = (None, "");
             for c in row {
-                if cur != Some(sgr(c.s)) {
-                    cur = Some(sgr(c.s));
-                    write!(out, "\x1b[{}m", sgr(c.s))?;
+                if style != Some(c.s) {
+                    let t = paint::sgr(self.look, c.s);
+                    if style.is_none() || t != sent {
+                        all.push_str("\x1b[");
+                        match self.depth {
+                            Depth::True => all.push_str(t),
+                            Depth::Index => all.push_str(&paint::indexed(t)),
+                        }
+                        all.push('m');
+                        sent = t;
+                    }
+                    style = Some(c.s);
                 }
-                write!(out, "{}", c.c)?;
+                all.push(c.c);
             }
-            write!(out, "\x1b[0m")?;
+            all.push_str("\x1b[0m");
         }
-        Ok(())
+        out.write_all(all.as_bytes())
+    }
+
+    #[cfg(test)]
+    pub fn cells(&self) -> Vec<(char, S)> {
+        self.cells.iter().map(|c| (c.c, c.s)).collect()
     }
 }

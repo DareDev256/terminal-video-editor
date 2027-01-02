@@ -31,6 +31,7 @@ fn tools() -> Value {
         tool("live_edit", "One move in a live session: it lands on the cut the person is watching, at once. Put in one clip a call. ops are those of propose_cut (at most 6, that belong together). why: a few words they read beside your name, 60 letters at most (\"cutting on the kick\"). seen: the number the last live answer gave. note: the id of the note this move settles, or, for one already settled, the note it carries on to a later clip; more: true keeps the note open because another move for it follows. Refused, with the reason and what is true now: while they have paused (call live_wait), when they did something you have not read, when a note of theirs is still open and this is not for it, and at any clip they cut by hand. A move they took back or rejected is not to be made again.", json!({"project": s, "why": s, "ops": {"type": "array", "items": {"type": "object"}}, "seen": n, "note": s, "more": {"type": "boolean"}}), &["project", "why", "ops", "seen"]),
         tool("live_wait", "Where the live session stands. Returns at once while it runs: notes_first (settle these before anything else), carry_on (notes already settled that hold for every later clip), news (what the person did since `seen`), cut_by_hand (clips you may not change), the cut as [number, name, asset, F<start>+<length>, from <frame of the item>], and the next `seen`. While they have paused it waits until they press play (seconds: 50 unless given, 600 at most; then call it again). finished: true when you have nothing left to do: it then returns only for news.", json!({"project": s, "seen": n, "seconds": n, "finished": {"type": "boolean"}}), &["project"]),
         tool("live_note", "Answer a note that needs no change, or that cannot be met; they read the text in the editor.", json!({"project": s, "note": s, "text": s, "seen": n}), &["project", "note", "text", "seen"]),
+        tool("taste", "Write down, for the person's next live session, what something they did in this one says about how they like a film cut. line: one short rule for the cut, 80 letters at most (\"keep wides under two seconds\"). because: the numbers it rests on, the ones in brackets in news (a note, a move they rejected or took back, a clip they trimmed); tcpro counts what they come to and puts that behind your line. Only what would hold for another film too, once, and after you have settled the thing itself. Two things that say the same are one line; the same numbers again say it better and replace it. instead_of: the number of a line you were given that it goes against, one with a film and a day at its end; the others are in their own words and stay. They read these lines and can take one out.", json!({"project": s, "line": s, "because": {"type": "array", "items": {"type": "integer"}}, "instead_of": n}), &["project", "line", "because"]),
         tool("footage", "See a library item: pictures spread evenly over it, or over in to out, each named with its frame in the item (the numbers insert_range and append_range take). count: 12, at most 24. Changes nothing.", json!({"project": s, "asset": s, "in": n, "out": n, "count": n}), &["project", "asset"]),
         tool("beats", "Where a library item's sound hits, as [frame of the item, strength 1 to 3]: kicks, other sharp hits, and the pace in beats a minute when it is steady. To cut on a kick, make the clip before it end on that frame of the music. Changes nothing.", json!({"project": s, "asset": s, "in": n, "out": n}), &["project", "asset"]),
         tool("export_files", "Write an export of a revision. Targets: fcp, resolve, premiere, otio, edl, capcut, kdenlive, srt, markers, mp4, review. Writes files only; sends nothing.", json!({"project": s, "revision": s, "target": s, "out_dir": s}), &["project", "target", "out_dir"]),
@@ -68,6 +69,17 @@ pub(crate) fn answer(name: &str, a: &Value) -> Result<Value> {
     }
     out.push(json!({"type": "text", "text": v.to_string()}));
     Ok(out.into())
+}
+
+/// What an agent is shown. One that tcpro started for a session whose person keeps no lines about how they cut reads
+/// nothing of them, here either.
+pub(crate) fn shown(only: Option<std::ffi::OsString>) -> Value {
+    let mut all = tools();
+    let kept = only.and_then(|d| Project::open(Path::new(&d)).ok()).is_none_or(|p| crate::taste::given(&p.events()).is_some());
+    if let (false, Some(l)) = (kept, all.as_array_mut()) {
+        l.retain(|t| t["name"] != "taste");
+    }
+    all
 }
 
 /// A server started for a live session (TCPRO_ONLY) reaches that cut and no other: the original least of all.
@@ -116,6 +128,13 @@ fn call(name: &str, a: &Value) -> Result<Value> {
             api::live_wait(&p, a["seen"].as_u64().unwrap_or(0), Duration::from_secs(a["seconds"].as_u64().unwrap_or(50).min(600)), a["finished"] == true)
         }
         "live_note" => api::live_note(&p, text("note")?, text("text")?, a["seen"].as_u64().ok_or_else(|| anyhow!("seen is required: the number the last live answer gave"))?),
+        "taste" => {
+            let because: Vec<u64> = match &a["because"] {
+                Value::Array(l) => l.iter().map(|n| n.as_u64().ok_or_else(|| anyhow!("because takes the numbers in news, not {n}"))).collect::<Result<_>>()?,
+                one => one.as_u64().into_iter().collect(),
+            };
+            crate::taste::note_down(&p, text("line")?, &because, a["instead_of"].as_u64())
+        }
         "beats" => api::beats(&p, text("asset")?, a["in"].as_i64(), a["out"].as_i64()),
         "job" => {
             let id = text("id")?;
@@ -146,7 +165,7 @@ pub fn serve() -> Result<()> {
                 let result = match m["method"].as_str().unwrap_or("") {
                     "initialize" => Ok(json!({"protocolVersion": m["params"]["protocolVersion"].as_str().unwrap_or("2025-11-25"), "capabilities": {"tools": {}}, "serverInfo": {"name": "tcpro", "version": env!("CARGO_PKG_VERSION")}})),
                     "ping" => Ok(json!({})),
-                    "tools/list" => Ok(json!({"tools": tools()})),
+                    "tools/list" => Ok(json!({"tools": shown(std::env::var_os("TCPRO_ONLY"))})),
                     "tools/call" => Ok(match answer(m["params"]["name"].as_str().unwrap_or(""), &m["params"]["arguments"]) {
                         Ok(v) => json!({"content": v}),
                         Err(e) => json!({"content": [{"type": "text", "text": e.to_string()}], "isError": true}),

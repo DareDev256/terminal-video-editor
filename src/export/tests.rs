@@ -646,8 +646,10 @@ fn clip_settings_are_in_the_mp4_and_in_the_final_cut_file() {
     let m = probe::probe(&out).unwrap();
     assert_eq!(m.video.unwrap().mul(probe::Rat::new(24, 1)).round(), 40);
     let lum = |n: i64| [((40 + n * 12 - 16) as f64 * 255.0 / 219.0).round() as u8; 3];
+    // All four in the message: a picture shown twice and one that is off look the same alone.
+    let four: Vec<u8> = (0..4).map(|k| at(&out, k, 90, 160)[0]).collect();
     for k in 0..4 {
-        near(at(&out, k, 90, 160), lum(2 + 2 * k), 5, &format!("every second frame of the source at frame {k}"));
+        near([four[k as usize]; 3], lum(2 + 2 * k), 5, &format!("every second frame of the source at frame {k} of {four:?}"));
     }
     let g = at(&out, 8, 90, 160);
     assert!(g[0].abs_diff(g[2]) < 5 && g[0] > 20, "red without colour is grey: {g:?}");

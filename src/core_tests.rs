@@ -878,3 +878,48 @@ fn the_clips_own_sound_still_goes_with_it_and_is_not_named_as_lost() {
     let said = p.events().last().unwrap().detail.clone();
     assert_eq!(said, "removed lib", "its own sound is not a loss");
 }
+
+#[test]
+fn a_moment_inside_the_last_picture_of_a_file_shows_that_picture() {
+    // A slowed clip ends on such a moment: between the last picture and the end of the file there is no next one.
+    let dir = crate::store::scratch().join(format!("vs-last-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = dir.join("ten.mp4");
+    let made = std::process::Command::new("ffmpeg").args(["-v", "error", "-nostdin", "-y", "-f", "lavfi", "-i", "testsrc=size=160x90:rate=24", "-frames:v", "10", "-c:v", "libx264", "-pix_fmt", "yuv420p"]).arg(&f).status();
+    if !made.is_ok_and(|s| s.success()) {
+        return;
+    }
+    let at = |n: f64| crate::media::frame(&f, (n / 24.0 * TICKS as f64) as i64, 64, 36);
+    let last = at(9.0).unwrap().rgba;
+    assert!(at(9.3).unwrap().rgba == last && at(9.9).unwrap().rgba == last, "the picture that is on show then");
+    assert!(at(8.0).unwrap().rgba != last);
+    assert!(at(30.0).is_err(), "far behind the end there is none, and that is said");
+}
+
+#[test]
+fn a_last_picture_that_stands_for_seconds_is_still_on_show() {
+    // A still screen in a recording, a slideshow: the last picture can have begun long before the moment asked for.
+    let dir = crate::store::scratch().join(format!("vs-slow-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (rate, every) in [("2", 0.5), ("1/3", 3.0)] {
+        let f = dir.join(format!("{}.mp4", every));
+        let made = std::process::Command::new("ffmpeg").args(["-v", "error", "-nostdin", "-y", "-f", "lavfi", "-i", &format!("testsrc=size=160x90:rate={rate}"), "-frames:v", "4", "-c:v", "libx264", "-pix_fmt", "yuv420p"]).arg(&f).status();
+        if !made.is_ok_and(|s| s.success()) {
+            return;
+        }
+        let at = |n: f64| crate::media::frame(&f, (n * every * TICKS as f64) as i64, 64, 36);
+        let last = at(3.0).unwrap().rgba;
+        for n in [3.05, 3.5, 3.8, 3.97] {
+            assert!(at(n).unwrap_or_else(|e| panic!("a picture every {every} s, at {n}: {e}")).rgba == last);
+        }
+        assert!(at(2.0).unwrap().rgba != last);
+        assert!(at(6.0).is_err(), "well behind the end there is none");
+    }
+    // A picture that begins a second after the sound ends a second later too.
+    let f = dir.join("late.mp4");
+    let made = std::process::Command::new("ffmpeg").args(["-v", "error", "-nostdin", "-y", "-f", "lavfi", "-i", "sine=duration=6", "-itsoffset", "1", "-f", "lavfi", "-i", "testsrc=size=160x90:rate=2", "-t", "6", "-frames:v", "4", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac"]).arg(&f).status();
+    assert!(made.unwrap().success());
+    let at = |s: f64| crate::media::frame(&f, (s * TICKS as f64) as i64, 64, 36);
+    assert!(at(2.9).unwrap().rgba == at(2.5).unwrap().rgba && at(2.0).unwrap().rgba != at(2.5).unwrap().rgba);
+    assert!(at(5.0).is_err(), "only sound is left there");
+}

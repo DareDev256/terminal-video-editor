@@ -130,13 +130,13 @@ pub(super) fn header(c: &mut Canvas, title: &str, sub: &str, keys: &[(&str, &str
         if i > 0 {
             x += 2;
         }
-        x = c.text(x, 0, 12, k, S::Ver) + 1;
+        x = c.text(x, 0, 12, k, S::Key) + 1;
         x = c.text(x, 0, 40, v, S::Mute);
     }
     rule(c, 1);
 }
 
-/// A selected row: vermilion from edge to edge, with a bar at the left.
+/// A selected row: filled from edge to edge, with a red bar at the left.
 fn select(c: &mut Canvas, y: u16) {
     c.fill(Rect { x: 1, y, w: c.w.saturating_sub(2), h: 1 }, S::VerFill);
     c.set(0, y, BAR, S::Ver);
@@ -146,7 +146,7 @@ fn select(c: &mut Canvas, y: u16) {
 fn bar(c: &mut Canvas, x: u16, y: u16, w: u16, permille: u32) {
     let full = (permille.min(1000) as u64 * w as u64 / 1000) as u16;
     for i in 0..w {
-        c.set(x + i, y, if i < full { '█' } else { '░' }, if i < full { S::Ver } else { S::Rule });
+        c.set(x + i, y, if i < full { '█' } else { '░' }, if i < full { S::Key } else { S::Rule });
     }
 }
 
@@ -1158,7 +1158,7 @@ impl App {
                 if i > 0 {
                     kx += 2;
                 }
-                kx = c.text(kx, 0, 8, k, S::Ver) + 1;
+                kx = c.text(kx, 0, 8, k, S::Key) + 1;
                 kx = c.text(kx, 0, 20, v, S::Mute);
             }
         }

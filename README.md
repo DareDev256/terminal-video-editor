@@ -2,15 +2,17 @@
 
 A video editing agent you can watch: your agent cuts the video in your terminal, live. You stop it, leave a note on the frame, and it fixes that first. Don't like a move? One key takes it back. What you cut by hand, it cannot touch.
 
+It cuts on the beat of your music when you ask for it, and it starts your next film from what you changed in the last one.
+
 **[Watch the one-minute film on YouTube](https://www.youtube.com/watch?v=hi0BX5Ufaok)**
 
 https://github.com/user-attachments/assets/045c68bd-55fd-44f0-9ae9-3f9eaf98c42d
 
-*The 60-second demo, with sound: one real session, from the typed command to the finished trailer playing in the editor. Below, an earlier session as a silent loop:*
+*The 60-second demo, with sound: one real session, from the typed command to the finished trailer playing in the editor. Below, two newer sessions as a silent loop; the second starts from what the first one taught it:*
 
-![An agent cutting a 15-second trailer in tcpro: clips land on the timeline one at a time, each with its reason; space stops it, a note goes on the frame, and the agent fixes that first](docs/live.gif)
+![An agent cutting a 15-second trailer in tcpro: clips land on the timeline one at a time, each with its reason; space stops it, X and Enter throw out one move, a note goes on the frame and the agent fixes that first. When the session ends, tcpro writes down how the person cut, and the next film opens on a face without being told](docs/live.gif)
 
-*A real session, sped up. The footage is [Sintel](https://durian.blender.org), © Blender Foundation, [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/).*
+*Two real sessions, sped up. The footage is [Sintel](https://durian.blender.org), © Blender Foundation, [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/).*
 
 macOS only, built and tested on Apple silicon. Intel Macs are untested. Free, MIT.
 
@@ -46,13 +48,30 @@ The source is a folder of footage, one video, or a tcpro project. tcpro makes a 
 |---|---|
 | space | stops both: the picture freezes, and the agent stops after the clip it is on. Again: both go on. Any edit or click by you stops them too |
 | n | a note on the frame you see. The agent settles it first, on that clip, then carries it to the others it holds for |
-| X | rejects any one move, not only the last. On the clip under the playhead, the first press shows what the agent did there: its reason, old and new in point and length. The second throws out that move only. Every later one stays, and the agent is told not to make it again. esc keeps it |
+| X | shows what the agent did on the picked clip or the clip under the playhead, with its reason, old and new in point and length. Enter throws out that move only. Every later one stays, and the agent is told not to make it again. esc keeps it |
 | U | takes back the agent's last move, one press a move |
 | ctrl-e | ends the session; the cut stays yours |
 
 A move is rejected whole. If it also changed the clip next door, that goes back too, and the first press says so. What is connected to a clip that goes (a cutaway, a text, a marker over it) goes with it. Where a later move was built on another clip this one touched, tcpro names that clip and does nothing. If the agent tries the same shot in the same place again, the project refuses it, unless a note of yours asks for it. A move that only took a clip out leaves no clip to point at: `U` takes it back while it is the last one.
 
 What you cut by hand is locked against the agent, unless you leave a note on it. The project itself refuses the edit; it does not rely on the agent behaving. The footage and the original project are only read.
+
+### It remembers how you cut
+
+When a session ends, or you leave it, tcpro writes down in a few plain lines what you did to the agent's cut: clips you trimmed or took out by hand, moves you threw out or took back, notes you left. The next session gets those lines with the brief.
+
+One real session left these, after two slow landscapes were thrown out, one note was typed and three clips were trimmed by hand:
+
+    Open on a face, never on an empty landscape: 2 moves thrown out, note “no empty landscapes, open on a face” · sintel-sample, 2 Jan 2027
+    Cut shorter: 3 clips trimmed by hand (06_alley_run 1.7 to 1.2s, 11_reaching_out 1.5 to 1.0s, 09_dragon_claw 1.4 to 0.9s) · sintel-sample, 2 Jan 2027
+
+The next session had the same brief, and nobody touched it. It opened on a face and used 17 clips of 0.9 seconds on average. The same session without the lines opened on an empty mountain for 2.8 seconds and used 11 clips of 1.4. One pair of sessions shows that it can work, not that it always will.
+
+The agent may put a name to what you did, but it has to say which of those things it means, and tcpro does the counting. It takes two trimmed clips to make a line about length, since one is a repair. A newer line about length replaces the older one, and at most twelve of tcpro's stay. What you wrote yourself goes only by your own hand, and a line you change is yours from then on.
+
+They are yours. `,` then `6` shows them: `x` takes a wrong one out, `o` switches it all off. It is a text file on your Mac (`tcpro taste` prints it and says where it is), so you can write lines of your own. `--taste FILE` keeps another set, for a client or a kind of film; `--taste off` leaves it out of one session. The lines go to the agent with the brief, so to the provider of its model, and nowhere else.
+
+### What it hears and what it costs
 
 When the brief speaks of beats or music, the agent hears the music first and gives each clip the length that lands its cut on a beat.
 
@@ -134,6 +153,8 @@ tcpro asks the terminal for the kitty graphics protocol when it starts.
 | WezTerm, iTerm2 | not tested | |
 
 `--pictures on|off|auto` forces it.
+
+The editor has two looks, lime and platinum: `,` then `5` changes it for good, `--look platinum` (or `TCPRO_LOOK=platinum`) for one start.
 
 ## Not there yet
 

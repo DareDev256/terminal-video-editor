@@ -2,6 +2,7 @@
 //! as fragments. Anything slow is made off the drawing thread, so motion never waits for ffmpeg.
 use crate::media::{self, Image};
 use crate::model::{Caption, TICKS};
+use crate::paint::Ink;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -183,11 +184,6 @@ pub fn clear(w: u32, h: u32) -> Image {
     Image { w, h, rgba: vec![0; (w * h * 4) as usize] }
 }
 
-pub const LIME: [u8; 4] = [214, 255, 46, 255];
-/// The playhead, so it never reads as the lime selection.
-pub const WHITE: [u8; 4] = [244, 244, 248, 255];
-pub const WAITING: [u8; 4] = [46, 46, 52, 255];
-
 /// One clip's filmstrip. `hidden` pixels of the clip are off the left edge, `tiles[n]` is the
 /// n-th tile counted from `first_tile`.
 pub struct Film<'a> {
@@ -198,8 +194,7 @@ pub struct Film<'a> {
     /// Whether the clip really starts and ends inside the box.
     pub ends: (bool, bool),
     pub picked: bool,
-    /// The colour of the clip's title bar, which frames its pictures.
-    pub tint: [u8; 4],
+    pub ink: &'a Ink,
     pub tiles: &'a [Option<Arc<Image>>],
 }
 
@@ -214,6 +209,8 @@ impl Film<'_> {
         let gap = if self.w > 8 { 2 } else { 0 };
         // One gap, on the left, where the title bar below has its own.
         let (left, right) = (if self.ends.0 { gap } else { 0 }, self.w);
+        // The light along its upper edge, a hair's breadth at any size.
+        let rim = if self.h >= 120 { 2 } else { 1 };
         for x in left..right {
             let at = self.hidden + x;
             let (n, tx) = (at / tile - self.first_tile(), at % tile);
@@ -224,7 +221,7 @@ impl Film<'_> {
                         let i = ((y * s.w + tx) * 4) as usize;
                         [s.rgba[i], s.rgba[i + 1], s.rgba[i + 2], 255]
                     }
-                    _ => WAITING,
+                    _ => self.ink.wait,
                 };
                 if tx == 0 && at > 0 {
                     c = [c[0] / 2, c[1] / 2, c[2] / 2, 255];
@@ -232,7 +229,7 @@ impl Film<'_> {
                 // The frame that makes pictures and title one clip.
                 let side = (self.w / 4).min(2);
                 if y < 3 || (self.ends.0 && x < left + side) || (self.ends.1 && x + side >= right) {
-                    c = self.tint;
+                    c = if y < rim { self.ink.rim } else if (self.ends.0 && x == left) || (self.ends.1 && x + 1 == right) { self.ink.side } else { self.ink.clip };
                 }
                 put(&mut out, x, y, c);
             }
@@ -244,7 +241,7 @@ impl Film<'_> {
             for x in left..right {
                 for y in 0..self.h {
                     if y < b || y + b >= self.h || x < left + if self.ends.0 { grip } else { 0 } || x + if self.ends.1 { grip } else { 0 } >= right {
-                        put(&mut out, x, y, LIME);
+                        put(&mut out, x, y, self.ink.picked);
                     }
                 }
             }
@@ -284,38 +281,37 @@ pub struct Sound {
     pub ticks_per_px: f64,
     pub peaks: Option<Arc<Vec<u8>>>,
     pub picked: bool,
-    /// Which of `TONES` to draw in.
+    /// Which of the look's tones to draw in.
     pub tone: u8,
 }
-
-/// Block and waveform colours: three speakers, then music and effects.
-pub const TONES: [([u8; 4], [u8; 4]); 4] = [
-    ([16, 78, 58, 255], [96, 232, 170, 255]),
-    ([70, 52, 118, 255], [190, 166, 255, 255]),
-    ([100, 68, 22, 255], [255, 198, 104, 255]),
-    ([20, 76, 100, 255], [112, 214, 255, 255]),
-];
 
 /// Peaks are stored this many times a second.
 pub const PEAK_RATE: i64 = 100;
 
-pub fn wave(w: u32, h: u32, clips: &[Sound]) -> Image {
+pub fn wave(w: u32, h: u32, clips: &[Sound], ink: &Ink) -> Image {
     // The lane runs unbroken, so its sounds read as clips on a track.
-    wave_on(Image { w, h, rgba: [36, 36, 46, 255].repeat((w * h) as usize) }, clips)
+    wave_on(Image { w, h, rgba: ink.bed.repeat((w * h) as usize) }, clips, ink)
 }
 
 /// The sound of the picture clips: only the clips are drawn, the rest stays clear so the cells
 /// below (the lane bed, "no audio") show through.
-pub fn wave_over(w: u32, h: u32, clips: &[Sound]) -> Image {
-    wave_on(clear(w, h), clips)
+pub fn wave_over(w: u32, h: u32, clips: &[Sound], ink: &Ink) -> Image {
+    wave_on(clear(w, h), clips, ink)
 }
 
-fn wave_on(mut out: Image, clips: &[Sound]) -> Image {
+fn wave_on(mut out: Image, clips: &[Sound], ink: &Ink) -> Image {
     let (w, h) = (out.w, out.h);
     // The bars stand on a shared baseline near the bottom of each block.
     let base = h.saturating_sub(3);
     for c in clips {
-        let (bed, bar) = TONES[c.tone as usize % TONES.len()];
+        // Its colours from the top of the block to the foot, worked out once for all its columns.
+        let tone = &ink.tones[c.tone as usize % ink.tones.len()];
+        let down = |[a, b]: [[u8; 3]; 2]| (0..h).map(|y| {
+            let c = [0, 1, 2].map(|i| (a[i] as i32 + (b[i] as i32 - a[i] as i32) * y as i32 / (h as i32 - 1).max(1)) as u8);
+            [c[0], c[1], c[2], 255]
+        }).collect::<Vec<_>>();
+        let (bed, bar) = (down(tone.bed), down(tone.bar));
+        let tip = if h >= 60 { 2 } else { 1 };
         let (from, to) = (c.from.max(0), c.to.min(w as i64));
         let bucket = |t: f64| (t.max(0.0) / TICKS as f64 * PEAK_RATE as f64) as usize;
         let level = |x: i64| {
@@ -334,7 +330,8 @@ fn wave_on(mut out: Image, clips: &[Sound]) -> Image {
             for y in 0..h {
                 let edge = c.picked && (y < 2 || y + 2 >= h);
                 let loud = y <= base && y + tall > base;
-                put(&mut out, x as u32, y, if edge { LIME } else if loud { bar } else { bed });
+                let lit = ink.glint.filter(|_| y + tall <= base + tip).map(|g| [g[0], g[1], g[2], 255]);
+                put(&mut out, x as u32, y, if edge { ink.picked } else if loud { lit.unwrap_or(bar[y as usize]) } else { bed[y as usize] });
             }
         }
         // Rounded bottom corners; the label row squares off the top.
@@ -492,13 +489,14 @@ mod tests {
     fn filmstrip_repeats_tiles_and_marks_the_picked_clip() {
         let red = Arc::new(Image { w: 10, h: 20, rgba: [200, 0, 0, 255].repeat(200) });
         let tiles = vec![Some(red), None];
-        let img = Film { w: 20, h: 20, tile: 10, hidden: 0, ends: (true, true), picked: false, tint: [1, 2, 3, 255], tiles: &tiles }.draw();
+        let ink = crate::paint::Look::Lime.ink();
+        let img = Film { w: 20, h: 20, tile: 10, hidden: 0, ends: (true, true), picked: false, ink, tiles: &tiles }.draw();
         let px = |i: &Image, x: u32, y: u32| i.rgba[((y * i.w + x) * 4) as usize..][..4].to_vec();
         assert_eq!(px(&img, 0, 5)[3], 0, "gap before the clip");
         assert_eq!(px(&img, 5, 5), [200, 0, 0, 255]);
-        assert_eq!(px(&img, 15, 5), WAITING, "a tile not made yet is a placeholder");
-        let img = Film { w: 20, h: 20, tile: 10, hidden: 0, ends: (true, true), picked: true, tint: [1, 2, 3, 255], tiles: &tiles }.draw();
-        assert_eq!(px(&img, 5, 0), LIME);
+        assert_eq!(px(&img, 15, 5), ink.wait, "a tile not made yet is a placeholder");
+        let img = Film { w: 20, h: 20, tile: 10, hidden: 0, ends: (true, true), picked: true, ink, tiles: &tiles }.draw();
+        assert_eq!(px(&img, 5, 0), ink.picked);
     }
 
     #[test]
@@ -506,7 +504,7 @@ mod tests {
         let mut p = vec![0u8; 100];
         p.extend(vec![255u8; 100]);
         let s = Sound { from: 0, to: 20, source_in: 0, ticks_per_px: TICKS as f64 / 10.0, peaks: Some(Arc::new(p)), picked: false, tone: 0 };
-        let img = wave(20, 20, &[s]);
+        let img = wave(20, 20, &[s], crate::paint::Look::Lime.ink());
         let lit = |x: u32| (0..20).filter(|y| img.rgba[((y * 20 + x) * 4) as usize] == 96).count();
         assert!(lit(15) > lit(3) * 4, "loud half is taller: {} vs {}", lit(15), lit(3));
     }
@@ -514,7 +512,7 @@ mod tests {
     #[test]
     fn sound_lane_picture_is_clear_where_there_is_no_clip() {
         let s = Sound { from: 10, to: 20, source_in: 0, ticks_per_px: TICKS as f64 / 10.0, peaks: Some(Arc::new(vec![200u8; 100])), picked: false, tone: 3 };
-        let img = wave_over(30, 12, &[s]);
+        let img = wave_over(30, 12, &[s], crate::paint::Look::Platinum.ink());
         let alpha = |x: u32, y: u32| img.rgba[((y * 30 + x) * 4 + 3) as usize];
         assert_eq!(alpha(2, 6), 0, "nothing before the clip, so its lane cells show");
         assert_eq!(alpha(25, 6), 0, "nothing after it");
@@ -549,5 +547,73 @@ mod tests {
         assert!(wait(&mut t) > 200);
         assert_eq!(t.round(&f), 3);
         std::fs::remove_file(&f).unwrap();
+    }
+
+    /// A filmstrip (picked or not) and both kinds of sound lane, in a look.
+    fn pictures(look: crate::paint::Look) -> [Image; 4] {
+        let ink = look.ink();
+        let tile = Arc::new(Image { w: 40, h: 64, rgba: (0..40u32 * 64).flat_map(|n| [(n % 251) as u8, (n / 40) as u8, 90, 255]).collect() });
+        let tiles = vec![Some(tile.clone()), None, Some(tile)];
+        let film = |picked| Film { w: 120, h: 64, tile: 40, hidden: 10, ends: (true, true), picked, ink, tiles: &tiles }.draw();
+        let peaks = Arc::new((0..400u32).map(|n| (n * 37 % 256) as u8).collect::<Vec<_>>());
+        let clip = |from: i64, tone: u8, picked: bool| Sound { from, to: from + 50, source_in: 0, ticks_per_px: TICKS as f64 / 25.0, peaks: Some(peaks.clone()), picked, tone };
+        let clips = || [clip(-10, 0, false), clip(44, 1, true), clip(100, 2, false), clip(160, 3, false)];
+        [film(false), film(true), wave(240, 48, &clips(), ink), wave_over(240, 48, &clips(), ink)]
+    }
+
+    fn at(i: &Image, x: u32, y: u32) -> [u8; 4] {
+        i.rgba[((y * i.w + x) * 4) as usize..][..4].try_into().unwrap()
+    }
+
+    #[test]
+    fn lime_pictures_are_what_every_version_before_drew() {
+        let sum = |i: &Image| i.rgba.iter().fold(0xcbf29ce484222325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x100000001b3));
+        assert_eq!(pictures(crate::paint::Look::Lime).each_ref().map(sum), [0x7e56a88f33684731, 0xfeeca92eaa03f406, 0x8d839b9400a50411, 0x9bc21c11f61a9c1]);
+    }
+
+    #[test]
+    fn a_look_changes_no_shape_and_no_footage() {
+        use crate::paint::{Look, LOOKS};
+        let was = pictures(Look::Lime);
+        for l in LOOKS {
+            for (n, (new, old)) in pictures(l).iter().zip(&was).enumerate() {
+                assert_eq!((new.w, new.h), (old.w, old.h));
+                // What is there is there, in every look; only the empty lane may let the ground through.
+                let shape = |i: &Image| (0..i.w * i.h).map(|k| i.rgba[k as usize * 4 + 3]).collect::<Vec<_>>();
+                if n != 2 {
+                    assert_eq!(shape(new), shape(old), "{l:?} {n}");
+                }
+            }
+            // The footage inside its frame is the footage.
+            let (new, old) = (&pictures(l)[0], &was[0]);
+            for (x, y) in [(10, 20), (20, 40), (90, 60), (80, 12)] {
+                assert_eq!(at(new, x, y), at(old, x, y), "{l:?} at {x},{y}");
+            }
+        }
+    }
+
+    #[test]
+    fn glass_has_light_on_its_upper_edge_and_its_sound_goes_dark_toward_the_foot() {
+        use crate::paint::{sgr, Look};
+        let sum = |c: [u8; 4]| c[..3].iter().map(|v| *v as u32).sum::<u32>();
+        let ink = Look::Platinum.ink();
+        let [film, picked, wave, _] = pictures(Look::Platinum);
+        assert_eq!(at(&film, 60, 0), ink.rim);
+        assert!(sum(ink.rim) > sum(ink.clip) + 120, "light, not another grey");
+        assert_eq!(at(&film, 60, 2), ink.clip, "and under it the colour of the title bar");
+        assert_eq!((at(&film, 2, 30), at(&film, 119, 30), at(&film, 3, 30)), (ink.side, ink.side, ink.clip), "a fainter line down its sides");
+        assert!(sum(ink.rim) > sum(ink.side) && sum(ink.side) > sum(ink.clip));
+        assert_eq!((at(&picked, 60, 1), at(&picked, 4, 30)), (ink.picked, ink.picked), "picked: platinum all round");
+        // The lane is clear where no sound lies, and a block begins in the colour of the label above it.
+        assert_eq!(at(&wave, 232, 20)[3], 0);
+        for (tone, x) in [(0u8, 20), (2, 120), (3, 180)] {
+            let on = crate::paint::tests::parts(sgr(Look::Platinum, crate::canvas::S::Voice(tone))).1;
+            assert_eq!(at(&wave, x, 0)[..3], on[..], "no seam under the label of tone {tone}");
+            assert!(sum(at(&wave, x, 0)) > sum(at(&wave, x, 46)) + 60, "tone {tone} is darker at its foot");
+        }
+        // Every bar ends in light and dims on its way down.
+        let x = (12..38).find(|x| at(&wave, *x, 30) != at(&wave, *x, 46) && sum(at(&wave, *x, 30)) > 300).expect("a tall bar");
+        let top = (0..48).find(|y| at(&wave, x, *y) == [255, 255, 255, 255]).expect("its tip");
+        assert!(sum(at(&wave, x, top + 1)) > sum(at(&wave, x, 44)), "the bar dims from {top} down");
     }
 }

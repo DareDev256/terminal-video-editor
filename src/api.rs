@@ -338,8 +338,12 @@ pub fn checks(p: &Project, rev: Option<&str>, sound: bool) -> Result<Value> {
 }
 
 pub fn changes(p: &Project, since: u64) -> Result<Value> {
-    let ev: Vec<Event> = p.events().into_iter().filter(|e| e.seq > since).take(200).collect();
-    let cursor = ev.last().map(|e| e.seq).unwrap_or(since);
+    let all: Vec<Event> = p.events().into_iter().filter(|e| e.seq > since).collect();
+    let end = all.last().map_or(since, |e| e.seq);
+    // What is known of the person's taste goes out with the brief and the news, where it is left out when it is switched off.
+    let mut ev: Vec<Event> = all.into_iter().filter(|e| !crate::taste::KINDS.contains(&e.kind.as_str())).collect();
+    let cursor = if ev.len() > 200 { ev[199].seq } else { end };
+    ev.truncate(200);
     let t = p.head()?;
     Ok(json!({"events": ev, "cursor": cursor, "revision": t.revision_id, "open_notes": t.notes.iter().filter(|n| n.state == "open").collect::<Vec<_>>()}))
 }
@@ -429,20 +433,21 @@ fn news(p: &Project, since: u64) -> Vec<String> {
     let ev = p.events();
     let on = ev.iter().rev().find(|e| e.kind == "live_on").map_or(0, |e| e.seq);
     ev.iter()
-        .filter(|e| e.seq > since.max(on) && crate::session::news(e))
+        .filter(|e| e.seq > since.max(on) && crate::session::news(e) && crate::taste::holds(&ev, e))
         .map(|e| {
-            if e.kind == "note" {
-                return format!("left a {}", e.detail);
+            let n = e.seq;
+            if let Some(said) = (e.kind == "note").then(|| format!("left a {}", e.detail)).or_else(|| crate::taste::heard(&ev, e)) {
+                return format!("[{n}] {said}");
             }
             let did = |rev: &str| p.load(rev).and_then(|now| Ok((p.load(now.parent_revision_id.as_deref().unwrap_or(""))?, now))).map(|(was, now)| in_words(&was, &now).join("; ")).unwrap_or_default();
             let diff = did(&e.revision);
             if let Some(rev) = crate::reject::rejected(e) {
                 let why = ev.iter().find(|m| m.revision == rev && m.why.is_some()).and_then(|m| m.why.clone()).unwrap_or_default();
-                format!("rejected one move of yours, \"{why}\", which had done this: {}. It is out, which did this: {diff}. Everything after it stays. Do not make that move again", did(rev))
+                format!("[{n}] rejected one move of yours, \"{why}\", which had done this: {}. It is out, which did this: {diff}. Everything after it stays. Do not make that move again", did(rev))
             } else if e.detail.starts_with("undid") {
-                format!("took back a move, which did this: {diff}. Do not make it again")
+                format!("[{n}] took back a move, which did this: {diff}. Do not make it again")
             } else {
-                format!("cut by hand: {}", if diff.is_empty() { e.detail.clone() } else { diff })
+                format!("[{n}] cut by hand: {}", if diff.is_empty() { e.detail.clone() } else { diff })
             }
         })
         .collect()
@@ -479,6 +484,10 @@ pub fn live_state(p: &Project, since: u64) -> Result<Value> {
     let over: Vec<Value> = t.tracks.iter().skip(1).flat_map(|k| k.clips.iter().enumerate().map(move |(i, c)| json!([k.id, i + 1, c.name, c.asset_id, format!("F{}+{}", c.at_ticks / ft, c.duration_ticks / ft)]))).collect();
     if !over.is_empty() {
         v["other_lanes"] = json!(over);
+    }
+    // Once, with the first answer: an agent of the person's own has not read them anywhere else.
+    if let Some(g) = crate::taste::given(&p.events()).filter(|g| since == 0 && !g.lines.is_empty()) {
+        v["taste"] = json!(g.lines.iter().map(|(n, l)| format!("{n}. {l}")).collect::<Vec<_>>());
     }
     Ok(v)
 }

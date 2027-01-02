@@ -73,28 +73,58 @@ fn scaled(path: &Path, source_ticks: i64, w: u32, h: u32, filter: &str, kind: &s
     if CACHED_ONLY.with(std::cell::Cell::get) {
         bail!("not decoded yet");
     }
-    let mut ffmpeg = Command::new("ffmpeg");
-    ffmpeg.args(["-v", "error", "-nostdin"]);
-    // A JPEG asked for its frame at 0 gives none at all, so the first frame is simply the first one read.
-    if source_ticks > 0 {
-        ffmpeg.args(["-ss", &format!("{:.6}", source_ticks as f64 / TICKS as f64)]);
+    let read = |from: i64, many: &[&str]| -> Result<Vec<u8>> {
+        let mut ffmpeg = Command::new("ffmpeg");
+        ffmpeg.args(["-v", "error", "-nostdin"]);
+        // A JPEG asked for its frame at 0 gives none at all, so the first frame is simply the first one read.
+        if from > 0 {
+            ffmpeg.args(["-ss", &format!("{:.6}", from as f64 / TICKS as f64)]);
+        }
+        let out = ffmpeg.arg("-i").arg(path).args(many).args(["-vf", filter, "-f", "rawvideo", "-pix_fmt", "rgba", "-"]).stdin(Stdio::null()).output();
+        Ok(out.context("ffmpeg is required")?.stdout)
+    };
+    let mut rgba = read(source_ticks, &["-frames:v", "1"])?;
+    if rgba.len() != want && source_ticks > 0 && still_on(path, source_ticks) {
+        rgba = last(path, source_ticks, filter, want)?;
     }
-    let out = ffmpeg
-        .arg("-i")
-        .arg(path)
-        .args(["-frames:v", "1", "-vf", filter, "-f", "rawvideo", "-pix_fmt", "rgba", "-"])
-        .stdin(Stdio::null())
-        .output()
-        .context("ffmpeg is required")?;
-    if out.stdout.len() != want {
+    if rgba.len() != want {
         bail!("no picture at that time in {}", path.display());
     }
     // Workers and the editor may make the same frame at once: write aside, then move into place.
     let part = file.with_extension(format!("part{}-{:?}", std::process::id(), std::thread::current().id()));
-    if std::fs::write(&part, &out.stdout).is_ok() {
+    if std::fs::write(&part, &rgba).is_ok() {
         let _ = std::fs::rename(&part, &file);
     }
-    Ok(Image { w, h, rgba: out.stdout })
+    Ok(Image { w, h, rgba })
+}
+
+/// Whether a file has a picture on show at that moment: its last one, where there is no next. Sound often runs on a little
+/// behind it, and a clip with it.
+fn still_on(path: &Path, source_ticks: i64) -> bool {
+    crate::export::picture_end(path).is_some_and(|end| source_ticks < end + TICKS / 4)
+}
+
+/// The last picture of a file, however long it stands: the last one of those from the key picture before this moment on.
+/// Read one by one, since a long stretch of large ones does not fit in memory.
+fn last(path: &Path, source_ticks: i64, filter: &str, want: usize) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let mut ffmpeg = Command::new("ffmpeg")
+        .args(["-v", "error", "-nostdin", "-noaccurate_seek", "-ss", &format!("{:.6}", source_ticks as f64 / TICKS as f64), "-i"])
+        .arg(path)
+        .args(["-fps_mode", "passthrough", "-vf", filter, "-f", "rawvideo", "-pix_fmt", "rgba", "-"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("ffmpeg is required")?;
+    let mut out = ffmpeg.stdout.take().context("no pipe from ffmpeg")?;
+    let (mut now, mut next) = (vec![], vec![0; want]);
+    while out.read_exact(&mut next).is_ok() {
+        std::mem::swap(&mut now, &mut next);
+        next.resize(want, 0);
+    }
+    ffmpeg.wait()?;
+    Ok(now)
 }
 
 /// Like `frame`, but filling the box and cropping the overflow.

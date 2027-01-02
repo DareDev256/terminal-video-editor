@@ -108,6 +108,9 @@ impl App {
         let (w, h) = self.picture_size(area, t);
         let at = fit(self.g, area, w, h);
         self.picture_box = at;
+        if self.pics.covered(at) {
+            return Ok(());
+        }
         let g = self.g;
         let (pw, ph) = (at.w as u32 * g.cw, at.h as u32 * g.ch);
         let showing: Vec<Text> = words::at(t, self.frame).cloned().collect();

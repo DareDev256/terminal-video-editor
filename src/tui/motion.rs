@@ -177,11 +177,11 @@ impl App {
             let rows = ((mix(m.from.3, m.to.3) / g.ch as f64).round() as u16).clamp(1, g.rows);
             let slot = SLOT_MOVE + n as u32;
             live.push(slot);
-            let key = format!("move{}{}{}", m.id, u8::from(m.out), m.born.elapsed().as_nanos() - start.elapsed().as_nanos());
+            let key = format!("move{}{}{}", m.id, u8::from(m.out), start.duration_since(m.born).as_nanos());
             if !self.pics.has(slot, &key) {
                 let img = match &m.img {
                     Some(i) => (**i).clone(),
-                    None => block(m.to.2.max(2.0) as u32, m.to.3.max(2.0) as u32, if m.out { [255, 110, 80, 255] } else if self.air.on() { strip::WAITING } else { strip::LIME }),
+                    None => block(m.to.2.max(2.0) as u32, m.to.3.max(2.0) as u32, if m.out { self.look.ink().gone } else if self.air.on() { self.look.ink().wait } else { self.look.ink().drop }),
                 };
                 let at = Rect { x: 0, y: 0, w: cols, h: rows };
                 self.pics.show(&mut self.out, slot, &key, at, 5, || Some(img))?;
@@ -207,12 +207,12 @@ impl App {
                 let wide = (k.duration_ticks / ft * tw as i64 / span.max(1)).max(1);
                 let cols = wide.clamp(3, 14) as u16;
                 let rows = self.lanes.iter().find(|l| Some(l.0) == t.tracks.iter().position(|k| k.kind == "video")).map(|l| l.2.saturating_sub(1).max(1)).unwrap_or(2);
-                let img = self.films.get(&k.id).map(|f| crop(f, cols as u32 * g.cw)).unwrap_or_else(|| block(cols as u32 * g.cw, rows as u32 * g.ch, strip::LIME));
+                let img = self.films.get(&k.id).map(|f| crop(f, cols as u32 * g.cw)).unwrap_or_else(|| block(cols as u32 * g.cw, rows as u32 * g.ch, self.look.ink().drop));
                 (img, format!("ghost{}x{cols}", k.id), cols, rows, (col as i64 - start).clamp(0, cols as i64 - 1))
             }
             Some(Drag::Asset { row, moving: true }) => {
                 let Some((id, _)) = self.lib_rows.get(row) else { return Ok(()) };
-                (block(8 * g.cw, 2 * g.ch, strip::LIME), format!("ghost-lib{id}"), 8, 2, 4)
+                (block(8 * g.cw, 2 * g.ch, self.look.ink().drop), format!("ghost-lib{id}"), 8, 2, 4)
             }
             _ => return Ok(()),
         };
@@ -284,5 +284,25 @@ impl App {
             None => {}
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_clip_in_the_air_keeps_one_picture_from_start_to_end() {
+        let mut a = new_app(true);
+        a.g = crate::gfx::Geometry { cols: 80, rows: 24, cw: 10, ch: 21 };
+        let born = Instant::now();
+        let m = |id: &str, start| Mover { id: id.into(), out: false, from: (0.0, 0.0, 40.0, 42.0), to: (400.0, 42.0, 80.0, 42.0), img: None, want: None, born, start };
+        a.movers = vec![m("one", Some(born)), m("two", Some(Instant::now()))];
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..20 {
+            a.draw_movers(&mut vec![]).unwrap();
+            seen.extend([SLOT_MOVE, SLOT_MOVE + 1].map(|s| a.pics.known_by(s)));
+        }
+        assert_eq!(seen.len(), 2, "sent again on every frame: {seen:?}");
     }
 }

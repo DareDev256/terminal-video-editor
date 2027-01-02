@@ -2,6 +2,7 @@
 use crate::canvas::{self, Canvas, S};
 use crate::gfx::{fit, geometry, Geometry, Rect, Screen};
 use crate::model::Timeline;
+use crate::paint::{Depth, Look};
 use crate::play::{Player, Step};
 use crate::store::{registered, Project};
 use crate::{engine, export, media, ops, proxy};
@@ -19,6 +20,7 @@ mod libplay;
 mod inspect;
 use inspect::Tool;
 mod keys;
+mod learned;
 mod live;
 mod motion;
 mod onair;
@@ -33,6 +35,7 @@ mod trim;
 mod transport;
 mod words;
 pub use strip::PEAK_RATE;
+pub(crate) use strip::shorten;
 use extra::DropTo;
 use crate::add::Land;
 use anyhow::{anyhow, Result};
@@ -164,6 +167,17 @@ struct App {
     /// timeline geometry of the last draw: row range, first column, width, first frame, frames shown
     lane: (u16, u16, u16, u16, i64, i64),
     zoom: u32,
+    /// The colours, what Settings remembers of them, and how many this terminal has.
+    look: Look,
+    look_kept: Look,
+    /// live sessions neither read nor leave lines about how the person cuts
+    taste_off: bool,
+    /// those lines, open to be read, and what Settings says of them
+    taste: Option<learned::Learned>,
+    taste_says: String,
+    /// how many a session left behind when it was left, or why none, for the line said after closing
+    learned: Result<usize, String>,
+    depth: Depth,
     /// which keys: 0.8 or Final Cut
     keys: keys::Layout,
     /// the one-time line about Final Cut's keys has been shown (kept in settings.json)
@@ -297,6 +311,8 @@ struct App {
     model: Option<model_view::ModelView>,
     mouse_at: (u16, u16),
     help: bool,
+    /// which page of the keys is up
+    help_page: usize,
     quit: bool,
     /// a film made of code: what is drawn, saved and changed outside
     code: film::Code,
@@ -377,8 +393,8 @@ fn new_app(small: bool) -> App {
         out: std::io::stdout(), pics: Screen::new(small), g: geometry(), prev: None, view: View::Gallery, cards: vec![], pick: 0,
         p: None, t: None, other: None, cmp_view: 0, stale: (false, false), frame: 0, mark: (None, None), input: None, edit: None,
         msg: (String::new(), false, Instant::now()), release: Release::Auto, unsent: None, deadline: None, quiet: Duration::from_secs(quiet),
-        player: None, live: Default::default(), air: Default::default(), preparing: None, fly: None, lane: (0, 0, 0, 0, 0, 1), zoom: 1, keys: keys::Layout::default(), keys_told: true, keys_told_put: true, looping: false, trim_typed: String::new(), trim_at: 0, lib_deck: None, lib_still: None, lib_marks: Default::default(), lib_pick: None, lib_order: vec![], range_out: None, speed: 1.0, back: None, hear: Default::default(), strip: vec![], waves: vec![], sound_lane: true, thumbs: strip::Thumbs::new(), pipe: vec![], drag: None, board_sel: 0, board: (String::new(), vec![]), export_sel: 0,
-        receipt: None, exporting: None, export_end: None, export_dest: None, screens_clock: 0, hero_of: String::new(), pending: vec![], snap: true, last_row: None, polled: Instant::now(), help: false, quit: false,
+        player: None, live: Default::default(), air: Default::default(), preparing: None, fly: None, lane: (0, 0, 0, 0, 0, 1), zoom: 1, keys: keys::Layout::default(), look: Look::default(), look_kept: Look::default(), taste_off: false, taste: None, taste_says: String::new(), learned: Ok(0), depth: Default::default(), keys_told: true, keys_told_put: true, looping: false, trim_typed: String::new(), trim_at: 0, lib_deck: None, lib_still: None, lib_marks: Default::default(), lib_pick: None, lib_order: vec![], range_out: None, speed: 1.0, back: None, hear: Default::default(), strip: vec![], waves: vec![], sound_lane: true, thumbs: strip::Thumbs::new(), pipe: vec![], drag: None, board_sel: 0, board: (String::new(), vec![]), export_sel: 0,
+        receipt: None, exporting: None, export_end: None, export_dest: None, screens_clock: 0, hero_of: String::new(), pending: vec![], snap: true, last_row: None, polled: Instant::now(), help: false, help_page: 0, quit: false,
         drop_to: DropTo::Timeline, slide: None, arrived: None, library: false, lib: None, lib_focus: false, lib_find: String::new(), lib_finding: false, lib_rejects_shown: false, lib_flags: Default::default(), lib_sel: 0, lib_top: 0, lib_rows: vec![], play_run: None, transport: vec![], lanes: vec![],
         picked: None, jobs: vec![], said: vec![], agent_sig: String::new(), waiting: None, frames: frames::Frames::new(), bad_frame: String::new(), light: (proxy::Mode::Auto, 0), light_sig: String::new(), incoming: HashMap::new(), looked: Instant::now(), building: None, model: None, mouse_at: (0, 0),
         dropping: None, films: HashMap::new(), movers: vec![], forming: forming::Forming::new(), motion_on: std::env::var("TCPRO_MOTION").map_or(true, |v| v != "0"), full: false,
@@ -435,10 +451,20 @@ fn start(open: Option<Project>, small: bool, model: Option<&Path>, hello: String
     let owed = a.film_owed();
     a.code = Default::default();
     restore();
-    for s in owed.into_iter().chain(left) {
+    let learned = match &a.learned {
+        Ok(0) => None,
+        Ok(n) => Some(format!("What it said about how you cut ({n} line{}) goes to your next one: tcpro taste", if *n == 1 { "" } else { "s" })),
+        Err(e) => Some(format!("What it said about how you cut was not kept: {e}")),
+    };
+    for s in owed.into_iter().chain(left).chain(learned) {
         println!("{s}");
     }
     r
+}
+
+/// Whether the lines that live sessions leave about how the person cuts are switched off in Settings.
+pub(crate) fn taste_off() -> bool {
+    modes::load().taste == "off"
 }
 
 fn restore() {
@@ -462,6 +488,7 @@ impl App {
 
     fn load_gallery(&mut self) {
         self.air_leave();
+        self.learned_told();
         self.view = View::Gallery;
         self.player = None;
         self.lib_leave();
@@ -486,6 +513,7 @@ impl App {
     fn open(&mut self, p: Project) -> Result<()> {
         let t = p.head()?;
         self.air_leave();
+        self.learned_told();
         // Edits saved earlier but never released are held until you re-arm them.
         let ev = p.events();
         let sent = ev.iter().rev().find(|e| e.kind == "feedback_ready").map(|e| e.seq).unwrap_or(0);
@@ -1052,6 +1080,7 @@ impl App {
                     if let Some(run) = &mut self.play_run {
                         run.1 = self.frame;
                     }
+                    let began = Instant::now();
                     let r = fit(self.g, self.preview_rect(), img.w, img.h);
                     write!(self.out, "\x1b[?2026h")?;
                     self.pics.show(&mut self.out, SLOT_MAIN, &format!("play{f}"), r, 0, || Some(img))?;
@@ -1067,6 +1096,7 @@ impl App {
                     }
                     write!(self.out, "\x1b[?2026l")?;
                     self.out.flush()?;
+                    crate::gfx::frame_took(began);
                 }
             }
         }
@@ -1183,11 +1213,14 @@ impl App {
             }
             return;
         }
+        if (self.settings || self.help) && self.air_brake(&k) {
+            (self.settings, self.taste, self.help) = (false, None, false);
+        }
         if self.settings {
             return self.key_settings(k);
         }
         if k.code == KeyCode::Char(',') && self.view != View::Model {
-            self.settings = true;
+            (self.settings, self.taste, self.taste_says) = (true, None, self.taste_state());
             return;
         }
         if k.code == KeyCode::Char('R') && self.p.is_some() && matches!(self.view, View::Cut | View::Activity | View::Pipeline) {
@@ -1197,11 +1230,12 @@ impl App {
             return;
         }
         if self.help {
-            self.help = false;
+            self.help_page += 1;
+            self.help = k.code == KeyCode::Char('?') && self.help_page < self.help_pages();
             return;
         }
         if k.code == KeyCode::Char('?') {
-            self.help = true;
+            (self.help, self.help_page) = (true, 0);
             return;
         }
         if self.view == View::Cut && self.air_gate(&k) {
@@ -1938,12 +1972,11 @@ impl App {
                 None => format!("F{from} · {}", n.clip_name),
             };
             let here = self.frame >= from && self.frame < n.end_ticks.map(|e| e / ft).unwrap_or(from + 1);
-            c.text(nx, y, nw, &format!("◆ {when}"), if here { S::Accent } else { S::Dim });
+            c.text(nx, y, nw, &format!("◆ {when}"), if here { S::Hot } else { S::Dim });
             y += 1;
-            let chars: Vec<char> = n.body.chars().collect();
-            for line in chars.chunks(nw.max(8) as usize - 2).take(3) {
+            for line in onair::lines(&n.body, nw.max(8) as usize - 2).iter().take(3) {
                 if y < base {
-                    c.text(nx + 2, y, nw - 2, &line.iter().collect::<String>(), S::Plain);
+                    c.text(nx + 2, y, nw - 2, line, S::Plain);
                     y += 1;
                 }
             }
@@ -1959,24 +1992,23 @@ impl App {
         // Beside the picture the checks sit at the foot; under it they follow the notes.
         let mut y = if self.g.cols < 90 { y + if open.is_empty() && a.h > 8 { 2 } else { 0 } } else { base.saturating_sub(reserve).max(y) };
         let per = nw.max(10) as usize - 2;
-        let mut block = |c: &mut Canvas, text: &str, s: S, max: usize| {
-            for line in text.chars().collect::<Vec<_>>().chunks(per).take(max) {
+        let mut block = |c: &mut Canvas, rows: &[String], s: S, max: usize| {
+            for line in rows.iter().take(max) {
                 if y < base {
-                    c.text(nx, y, nw, &line.iter().collect::<String>(), s);
+                    c.text(nx, y, nw, line, s);
                     y += 1;
                 }
             }
         };
         if !checks.is_empty() {
-            block(c, &format!("Instant checks · {}", checks.len()), S::Bold, 1);
+            block(c, &[format!("Instant checks · {}", checks.len())], S::Bold, 1);
             for h in checks.iter().take(3) {
-                block(c, &format!("F{} {}", h.frame, h.text), if h.warn { S::Warn } else { S::Dim }, 2);
+                block(c, &onair::lines(&format!("F{} {}", h.frame, h.text), per), if h.warn { S::Warn } else { S::Dim }, 2);
             }
         }
         if let Some((_, text)) = self.said.last() {
-            block(c, "", S::Plain, 1);
-            block(c, " Agent ", S::AccentFill, 1);
-            block(c, text, S::Accent, 4);
+            block(c, &[" Agent ".into()], S::AccentFill, 1);
+            block(c, &onair::lines(text, per), S::Accent, 4);
         }
     }
 
@@ -2026,6 +2058,9 @@ impl App {
     fn picture_in(&mut self, slot: u32, area: Rect, p: &Project, t: &Timeline, f: i64) -> Result<()> {
         let (w, h) = self.picture_size(area, t);
         let at = fit(self.g, area, w, h);
+        if self.pics.covered(at) {
+            return Ok(self.pics.hide(&mut self.out, slot)?);
+        }
         let c = t.clip_at(f).map(|i| t.video().unwrap().clips[i].clone());
         let mine = p.dir.display().to_string();
         let key = format!("{mine}|{:?}{w}x{h}", c.map(|c| (c.source_in_ticks + c.source_at(f * t.frame_ticks() - c.at_ticks), c.asset_id)));
@@ -2116,8 +2151,17 @@ impl App {
 
     fn draw_text(&mut self) -> Result<()> {
         self.note_modes();
+        let c = self.text_all();
+        c.flush(&mut self.out, self.prev.as_ref())?;
+        self.prev = Some(c);
+        Ok(())
+    }
+
+    /// Every cell of the screen as it stands now.
+    fn text_all(&mut self) -> Canvas {
         let (w, h) = (self.g.cols, self.g.rows);
         let mut c = Canvas::new(w, h);
+        (c.look, c.depth) = (self.look, self.depth);
         // Only what this draw puts on screen can be pressed: not the buttons under the help, or in another view.
         self.transport.clear();
         self.air.loss_warning_drawn = false;
@@ -2153,15 +2197,17 @@ impl App {
         }
         // Messages borrow the line above the strip for a few seconds; the send button stays.
         if !self.msg.0.is_empty() && !self.is_full() {
-            let y = if self.view == View::Model { h - 1 } else { h - 2 };
+            // Under the keys there is no button and the last line is free; the one above it is theirs.
+            let button = self.view == View::Cut && !self.help;
+            let y = if self.view == View::Model || self.help { h - 1 } else { h - 2 };
             let calm = self.calm();
             let long = self.msg.0.chars().count();
             // One that does not fit beside the button takes the whole line for its few seconds, and one that does not
             // fit there either starts on the line above.
-            let x = if self.view == View::Cut && long + 24 <= w as usize { 22 } else if self.view == View::Cut { 0 } else { 1 };
+            let x = if button && long + 24 <= w as usize { 22 } else if button { 0 } else { 1 };
             let room = w.saturating_sub(x + 2) as usize;
             let mut said = self.msg.0.clone();
-            if self.view == View::Cut && long > room && self.edit.is_none() && self.pending.is_empty() {
+            if button && long > room && self.edit.is_none() && self.pending.is_empty() {
                 let cut = said.char_indices().take(room).filter(|(_, c)| *c == ' ').last().map_or(0, |(i, _)| i);
                 let rest = said.split_off(cut);
                 c.fill(Rect { x, y: y - 1, w: w.saturating_sub(x), h: 1 }, S::Plain);
@@ -2170,7 +2216,7 @@ impl App {
             }
             c.fill(Rect { x, y, w: w.saturating_sub(x), h: 1 }, if calm { S::Ground } else { S::Plain });
             let style = match (self.msg.1, calm) {
-                (true, true) => S::VerFill,
+                (true, true) => S::Fault,
                 (false, true) => S::Ink,
                 (true, false) => S::Warn,
                 (false, false) => S::Accent,
@@ -2186,15 +2232,14 @@ impl App {
             c.text(x, h - 1, span, &self.msg.0, if self.msg.1 { S::Warn } else { S::Accent });
         }
         self.text_overlays(&mut c);
-        c.flush(&mut self.out, self.prev.as_ref())?;
-        self.prev = Some(c);
-        Ok(())
+        c
     }
 
-    fn text_help(&self, c: &mut Canvas) {
+    /// The keys as lines for a pane of this size, how wide a column of them is, and how many lines are in one.
+    fn keys_flow(&self, w: u16, h: u16) -> (Vec<(&'static str, String)>, u16, usize) {
         let fcp = self.keys == keys::Layout::Fcp;
         let mut rows = Vec::from([
-            ("space", "play or pause"), ("▶ ▮▮ ■", "play, pause, stop: back to where play began"), ("z", "full screen picture (tap plays); z or esc back"), (",", "settings: send mode, render popups, film-safe"), ("R", "the last four renders"), ("h g p", "tabs: Activity, Gallery, Renders; esc comes back"), ("U", "undo everything the agent changed in its last turn"), if fcp { ("← →", "one frame; with shift ten; ↑ ↓ previous or next cut") } else { ("← →", "one frame; with shift the previous or next cut") }, ("[ ]", "mark a range"), ("n", "pin a note (paused second, or the range)"),
+            ("space", "play or pause"), ("▶ ▮▮ ■", "play, pause, stop: back to where play began"), ("z", "full screen picture (tap plays); z or esc back"), (",", "settings: send mode, render popups, film-safe, keys, and the look (lime or platinum)"), ("R", "the last four renders"), ("h g p", "tabs: Activity, Gallery, Renders; esc comes back"), ("U", "undo everything the agent changed in its last turn"), if fcp { ("← →", "one frame; with shift ten; ↑ ↓ previous or next cut") } else { ("← →", "one frame; with shift the previous or next cut") }, ("[ ]", "mark a range"), ("n", "pin a note (paused second, or the range)"),
             if fcp { ("ctrl-t", "text on the picture: type or edit; alt-t another one") } else { ("w W", "text on the picture: type or edit, another one") }, ("C", "cut the clip at the playhead"), ("{ }", "throw away this clip before / after the playhead"), (if fcp { "enter I" } else { "i" }, "settings: speed, colour, sound, size, moves"), ("M ; '", "marker here (again: name), before, after"), ("N", "snapping on or off"), ("u Y", "undo, redo; both outlive closing tcpro"), ("ctrl-s", "a film made of code (Hyperframes, Remotion): save the cut into its source; enter opens a scene's words, media and times; ctrl-r reads the source again"), ("t", "trim the nearest cut; t again: next tool; type +5 or -12 then enter; / plays around the cut"), ("s", "try other takes of this shot"), ("< >", "move this clip earlier or later"),
             if fcp { ("c", "pick the clip under the playhead: overlay, then main, then its sound, then none") } else { ("c", "compare with a proposal, the version you approved, or the one before") }, if fcp { ("v", "compare with a proposal, the version you approved, or the one before") } else { ("v", "also compares") }, ("V", "approve this version: v and tcpro changed tell what changed since"), ("b", "board"), if fcp { ("E", "export to other editors") } else { ("e", "export to other editors") }, ("m", "feedback: countdown, hold, or at once"),
             ("a", "send to agent now: releases and nudges its pane"), ("drop", if fcp { "drop a file in; D picks where it lands" } else { "drop a file in; d picks where it lands" }), (if fcp { "L p" } else { "l p" }, "library, pipeline"), ("ctrl-f", "library: find as you type (esc clears); f favourite, Delete rejects and hides, H shows rejects; kept per project"), ("click", "library item: click plays it in the picture without cutting it in; space plays or pauses; esc or a click on the timeline goes back to the cut"), (if fcp { "A" } else { "k" }, "the Audio lane under the timeline: show or hide"),
@@ -2206,19 +2251,10 @@ impl App {
             rows.insert(0, ("FCP keys", "Final Cut's own. Settings (,) 4 brings back the 0.8 keys. j k l play back, stop, forward (again for 2x, 4x, 8x); i o mark the range, x marks the clip, / plays it, ctrl-l loops, delete takes it out, esc clears it; shift-left and shift-right move 10 frames (10 frames of the item when one is in front); ctrl-p goes to a time; Z fits the cut; A audio lane; L library; w e d q put the chosen library item (its marked range, or all of it) into the cut: insert at the playhead, add to the end, overwrite at the playhead, connect on top; enter or I clip settings; X cancels the countdown; esc never opens the gallery (g does)"));
         }
         if self.air.on() {
+            rows.insert(0, ("TASTE", "when a session ends, or you leave it, what your notes, rejects, take-backs and trims said is kept in a few lines, and your next session starts from them; settings (,) 6 shows them, takes a wrong one out, or switches it off"));
             rows.insert(0, ("LIVE", "space stops the agent and the picture, space again: both go on; n a note on this frame, settled first when you play (dictated words make one by themselves); X shows its move on the picked clip or the clip under the playhead (c picks another lane), Enter throws out that one move and keeps every later one, and what is connected to a clip that goes, goes with it; U takes back its last move; what you cut by hand carries ☺ and is locked against it; ctrl-e ends the session, the cut stays"));
         }
-        if let Some((name, rows)) = self.help_rows() {
-            c.text(2, 1, c.w, &format!("tcpro · {name} keys"), S::Bold);
-            for (i, (k, v)) in rows.iter().enumerate() {
-                c.text(2, 3 + i as u16, 14, k, S::Accent);
-                c.text(17, 3 + i as u16, c.w.saturating_sub(18), v, S::Plain);
-            }
-            c.text(2, 4 + rows.len() as u16, c.w, "any key closes", S::Dim);
-            return;
-        }
-        c.text(2, 1, c.w, "tcpro keys", S::Bold);
-        let flow = |room: usize| -> Vec<(&str, String)> {
+        let flow = |room: usize| -> Vec<(&'static str, String)> {
             let mut out = vec![];
             for (k, v) in rows.iter() {
                 let (mut key, mut line) = (*k, String::new());
@@ -2235,16 +2271,41 @@ impl App {
             }
             out
         };
-        // One column where it fits, else two: every key has to be on the page.
-        let (tall, room) = (c.h.saturating_sub(4).max(1) as usize, c.w.saturating_sub(12).max(10) as usize);
-        let (mut lines, mut side) = (flow(room), c.w);
-        if lines.len() > tall && c.w >= 100 {
-            side = c.w / 2;
-            lines = flow(side as usize - 13);
+        // One column where it fits, else two. The last row stays free: a message is shown there.
+        let (tall, room) = (h.saturating_sub(4).max(1) as usize, w.saturating_sub(12).max(10) as usize);
+        let lines = flow(room);
+        if lines.len() > tall && w >= 100 { (flow(w as usize / 2 - 13), w / 2, tall) } else { (lines, w, tall) }
+    }
+
+    /// How many pages the keys take in this pane: what two columns do not hold comes on the next one.
+    fn help_pages(&self) -> usize {
+        if self.help_rows().is_some() {
+            return 1;
         }
-        let per = if side == c.w { lines.len() } else { lines.len().div_ceil(2).max(tall.min(lines.len())) };
-        for (i, (k, line)) in lines.iter().enumerate() {
-            let (x, y) = (side * (i / per.max(1)) as u16, 3 + (i % per.max(1)) as u16);
+        let (lines, side, tall) = self.keys_flow(self.g.cols, self.g.rows);
+        lines.len().div_ceil(tall * (self.g.cols / side.max(1)).max(1) as usize).max(1)
+    }
+
+    fn text_help(&self, c: &mut Canvas) {
+        if let Some((name, rows)) = self.help_rows() {
+            c.text(2, 1, c.w, &format!("tcpro · {name} keys"), S::Bold);
+            for (i, (k, v)) in rows.iter().enumerate() {
+                c.text(2, 3 + i as u16, 14, k, S::Accent);
+                c.text(17, 3 + i as u16, c.w.saturating_sub(18), v, S::Plain);
+            }
+            c.text(2, 4 + rows.len() as u16, c.w, "any key closes", S::Dim);
+            return;
+        }
+        let (lines, side, tall) = self.keys_flow(c.w, c.h);
+        let a_page = tall * (c.w / side.max(1)).max(1) as usize;
+        let pages = lines.len().div_ceil(a_page).max(1);
+        let page = self.help_page.min(pages - 1);
+        c.text(2, 1, c.w, "tcpro keys", S::Bold);
+        if pages > 1 {
+            c.text(13, 1, c.w.saturating_sub(14), &format!("{} of {pages} · {}", page + 1, if page + 1 < pages { "? next page · any other key closes" } else { "any key closes" }), S::Dim);
+        }
+        for (i, (k, line)) in lines.iter().skip(page * a_page).take(a_page).enumerate() {
+            let (x, y) = (side * (i / tall) as u16, 3 + (i % tall) as u16);
             c.text(2 + x, y, 9, k, S::Accent);
             c.text(11 + x, y, side.saturating_sub(12), line, S::Plain);
         }
@@ -2285,7 +2346,7 @@ impl App {
         let end = match self.lib_line() {
             Some((name, _)) => c.text(x + 1, 0, w.saturating_sub(x + 2), &format!("Library: {name}"), S::Accent),
             None => match self.film_state() {
-                Some(s) => c.text(x + 1, 0, 44, &format!("{} · {s}", t.revision_id), if self.code.unsaved { S::Accent } else { S::Dim }),
+                Some(s) => c.text(x + 1, 0, 44, &format!("{} · {s}", t.revision_id), if self.code.unsaved { S::Hot } else { S::Dim }),
                 None => c.text(x + 1, 0, 30, &format!("{} · current", t.revision_id), S::Dim),
             },
         };
@@ -2606,11 +2667,11 @@ impl App {
             }
             let (ca, cb) = (clamp(col(a)), clamp(col(e)));
             for k in ca + 1..cb {
-                c.set(x0 + k, y, '─', S::Accent);
+                c.set(x0 + k, y, '─', S::Hot);
             }
-            c.set(x0 + ca.min(tw - 1), y, '◆', S::Accent);
+            c.set(x0 + ca.min(tw - 1), y, '◆', S::Hot);
             if n.end_ticks.is_some() {
-                c.set(x0 + cb.min(tw - 1), y, '◆', S::Accent);
+                c.set(x0 + cb.min(tw - 1), y, '◆', S::Hot);
             }
         }
         if let (Some(a), b) = self.mark {
@@ -2664,7 +2725,7 @@ impl App {
                     c.text(1, sy, w - 2, &line, if self.film_failed() { S::Warn } else { S::Select });
                 }
                 if let Some(e) = self.pending.last().filter(|_| self.film_refused().is_none()) {
-                    c.text(1, sy, w - 2, &format!(" New cut {} ready: {} [v] ", e.revision, e.detail), S::AccentFill);
+                    c.text(1, sy, w - 2, &format!(" New cut {} ready: {} [v] ", e.revision, e.detail), S::Flash);
                 }
             }
         }
@@ -2699,7 +2760,7 @@ impl App {
             }
             line += &part;
         }
-        c.text(x + 2, h - 2, room as u16, &line, if self.unsent.is_some() { S::Accent } else { S::Dim });
+        c.text(x + 2, h - 2, room as u16, &line, if self.unsent.is_some() { S::Hot } else { S::Dim });
         let making = self.jobs.iter().find(|j| j.state == "running").map(|j| format!("{} {}% · ", j.label, j.percent)).unwrap_or_default();
         let proxies = match self.light {
             (proxy::Mode::Off, _) => "originals only (P) · ".to_string(),
@@ -2745,7 +2806,7 @@ impl App {
             live.push(slot);
             let shown: String = tiles.iter().map(|x| if x.is_some() { '1' } else { '0' }).collect();
             let key = format!("{}|{}|{}|{w}x{h}|{hidden}|{:?}|{}|{}|", k.asset_id, k.source_in_ticks, k.duration_ticks, b.ends, b.picked, self.thumbs.round(&path)) + &exact + &shown;
-            let film = strip::Film { w, h, tile, hidden, ends: b.ends, picked: b.picked, tint: [44, 86, 142, 255], tiles: &tiles };
+            let film = strip::Film { w, h, tile, hidden, ends: b.ends, picked: b.picked, ink: self.look.ink(), tiles: &tiles };
             let mut drawn = None;
             self.pics.show(&mut self.out, slot, &key, b.area, 1, || {
                 let img = film.draw();
@@ -2802,9 +2863,9 @@ impl App {
                 key.push_str(&format!("|{}:{a}:{b}:{source_in}:{}{}{tone}", k.asset_id, u8::from(peaks.is_some()), u8::from(picked)));
                 sounds.push(strip::Sound { from: a, to: b, source_in, ticks_per_px: pace / per, peaks, picked, tone });
             }
-            let slot = SLOT_WAVE + n as u32;
+            let (slot, ink) = (SLOT_WAVE + n as u32, self.look.ink());
             live.push(slot);
-            self.pics.show(&mut self.out, slot, &key, area, 1, || Some(if over { strip::wave_over(w, h, &sounds) } else { strip::wave(w, h, &sounds) }))?;
+            self.pics.show(&mut self.out, slot, &key, area, 1, || Some(if over { strip::wave_over(w, h, &sounds, ink) } else { strip::wave(w, h, &sounds, ink) }))?;
         }
         Ok(())
     }
@@ -2828,7 +2889,7 @@ impl App {
             }
             _ => None,
         };
-        for (slot, frame, thick, cap, colour) in [(SLOT_HEAD, Some(self.frame), 2, true, strip::WHITE), (SLOT_DROP, drop, 5, false, strip::LIME)] {
+        for (slot, frame, thick, cap, colour) in [(SLOT_HEAD, Some(self.frame), 2, true, self.look.ink().head), (SLOT_DROP, drop, 5, false, self.look.ink().drop)] {
             let Some(f) = frame.filter(|f| *f >= first && *f <= first + span) else {
                 self.pics.hide(&mut self.out, slot)?;
                 continue;

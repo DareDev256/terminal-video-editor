@@ -25,12 +25,14 @@ mod media;
 mod model;
 mod model3d;
 mod ops;
+mod paint;
 mod place;
 mod play;
 mod proxy;
 mod reject;
 mod session;
 mod store;
+mod taste;
 mod tui;
 mod words;
 
@@ -46,6 +48,8 @@ const HELP: &str = "tcpro: terminal video editor for coding agents
   tcpro live SOURCE LINE         an agent cuts while you watch: space stops it, n leaves a note, space goes on
       LINE says what it should be. SOURCE is only read. [--keep] start from the cut as it is [--into DIR]
       [--agent claude|codex|pi] who cuts (claude; or TCPRO_LIVE_AGENT) [--no-agent] one of your own is already running
+      [--taste FILE|off] where the lines about how you cut are kept (or TCPRO_TASTE; your own file unless you say)
+  tcpro taste                    those lines: what your live sessions said about how you like a film cut
   tcpro live hold|play|end DIR   the same from a script
   tcpro gallery                  your projects
   tcpro open DIR [--small]       the same as tcpro DIR
@@ -82,7 +86,8 @@ const HELP: &str = "tcpro: terminal video editor for coding agents
   tcpro text DIR add|set|remove|list [--id t1 --text T --frame F --frames N --x 0.5 --y 0.8 --size 0.07]
   tcpro mcp                      stdio MCP server
 
-  --pictures on|off|auto         pictures in the editor (env TCPRO_PICTURES, default auto: ask the terminal)";
+  --pictures on|off|auto         pictures in the editor (env TCPRO_PICTURES, default auto: ask the terminal)
+  --look lime|platinum           its colours (env TCPRO_LOOK, default lime; in the editor: , then 5)";
 
 struct Args(Vec<String>);
 
@@ -195,6 +200,10 @@ fn run() -> Result<()> {
         // Read by the editor at start-up (gfx::wanted); nothing else runs yet.
         std::env::set_var("TCPRO_PICTURES", v);
     }
+    if let Some(v) = a.opt("--look")? {
+        // Read by the editor at start-up too (App::start_settings).
+        std::env::set_var("TCPRO_LOOK", paint::Look::named(&v)?.name());
+    }
     let cmd = if a.0.is_empty() || a.0[0].starts_with("--small") { "gallery".to_string() } else { a.0.remove(0) };
     let print = |v: serde_json::Value| println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
     match cmd.as_str() {
@@ -209,9 +218,25 @@ fn run() -> Result<()> {
             }
             tui::run(None, small, String::new())
         }
+        "taste" => {
+            let Some(f) = taste::file() else {
+                println!("switched off; in the editor: , then 6, then o turns it on");
+                return Ok(());
+            };
+            println!("{}", f.display());
+            let l = taste::lines(&f)?;
+            if l.is_empty() {
+                println!("no lines yet: a live session leaves them when it ends");
+            }
+            (1..).zip(l).for_each(|(n, l)| println!("{n}. {l}"));
+            Ok(())
+        }
         "live" => {
             let (keep, alone, small) = (a.flag("--keep"), a.flag("--no-agent"), a.flag("--small"));
             let asked = a.opt("--agent")?;
+            if let Some(v) = a.opt("--taste")? {
+                std::env::set_var("TCPRO_TASTE", taste::asked(&v)?);
+            }
             let into = a.opt("--into")?.map(std::path::absolute).transpose()?;
             let first = a.0.first().cloned().unwrap_or_default();
             if let ("hold" | "play" | "end", 2) = (first.as_str(), a.0.len()) {
@@ -219,7 +244,10 @@ fn run() -> Result<()> {
                 match first.as_str() {
                     "hold" => session::hold(&p)?,
                     "play" => session::play(&p)?,
-                    _ => session::end(&p)?,
+                    _ => {
+                        session::end(&p)?;
+                        taste::leave(&p)?.iter().for_each(|l| println!("learned: {l}"));
+                    }
                 }
                 return Ok(());
             }

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 const FT: i64 = TICKS / 24;
 
-fn original(tag: &str) -> Project {
+pub(crate) fn original(tag: &str) -> Project {
     let root = crate::store::scratch().join(format!("live-{tag}"));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(root.join("film/media")).unwrap();
@@ -41,19 +41,19 @@ fn bytes(d: &Path) -> Vec<(PathBuf, Vec<u8>, std::time::SystemTime)> {
     v
 }
 
-fn live(tag: &str, keep: bool) -> Project {
+pub(crate) fn live(tag: &str, keep: bool) -> Project {
     start(&original(tag).dir, "a fast fight", keep, None).unwrap()
 }
 
-fn seen(p: &Project) -> u64 {
+pub(crate) fn seen(p: &Project) -> u64 {
     api::live_state(p, 0).unwrap()["seen"].as_u64().unwrap()
 }
 
-fn edit(p: &Project, why: &str, ops: Value) -> Result<Value> {
+pub(crate) fn edit(p: &Project, why: &str, ops: Value) -> Result<Value> {
     api::live_edit(p, &json!({"why": why, "ops": ops, "seen": seen(p)}))
 }
 
-fn add(p: &Project, asset: &str, from: i64) -> Result<Value> {
+pub(crate) fn add(p: &Project, asset: &str, from: i64) -> Result<Value> {
     edit(p, "on the kick", json!([{"op": "append_range", "asset": asset, "in": from, "out": from + 24}]))
 }
 
@@ -61,7 +61,7 @@ fn ids(p: &Project) -> Vec<String> {
     p.head().unwrap().video().unwrap().clips.iter().map(|c| c.id.clone()).collect()
 }
 
-fn human(p: &Project, f: impl FnOnce(&mut Timeline) -> Result<String>) {
+pub(crate) fn human(p: &Project, f: impl FnOnce(&mut Timeline) -> Result<String>) {
     p.commit(None, "edit", "human", f).unwrap();
 }
 

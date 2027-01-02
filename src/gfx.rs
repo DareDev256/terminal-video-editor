@@ -178,6 +178,13 @@ fn log(v: serde_json::Value) {
     }
 }
 
+/// How long one played frame took to draw and hand over, for scripts/look-bench.py (TCPRO_PROBE_LOG).
+pub fn frame_took(since: Instant) {
+    if std::env::var_os("TCPRO_PROBE_LOG").is_some() {
+        log(serde_json::json!({"event": "frame", "us": since.elapsed().as_secs_f64() * 1e6}));
+    }
+}
+
 /// Milliseconds since TCPRO_T0 (Unix seconds, set by whoever started tcpro), for start-up timing in real terminals.
 fn since_t0() -> Option<f64> {
     let t0: f64 = std::env::var("TCPRO_T0").ok()?.parse().ok()?;
@@ -234,6 +241,8 @@ pub struct Screen {
     /// why pictures are off, for the empty picture box
     pub notice: Option<&'static str>,
     drawn: bool,
+    /// Panels of words on top: a picture that would lie over one is put away while it is there.
+    pub cover: Vec<Rect>,
 }
 
 impl Screen {
@@ -243,7 +252,7 @@ impl Screen {
         // VS_INLINE sends full-size pictures in-band (used by the screen check).
         let inline = small || remote || std::env::var_os("VS_INLINE").is_some();
         let path = if inline { Path::Inband } else { Path::Shm };
-        Self { inline, small: small || remote, shown: HashMap::new(), offs: HashMap::new(), names: VecDeque::new(), serial: 0, path, notice: None, drawn: false }
+        Self { inline, small: small || remote, shown: HashMap::new(), offs: HashMap::new(), names: VecDeque::new(), serial: 0, path, notice: None, drawn: false, cover: vec![] }
     }
     /// Settle the picture path once, in raw mode, before the first draw. Returns the notice to show when pictures are off.
     /// Rex, ssh and VS_INLINE (the screen checks) keep the path `new` chose, without asking: those are known to show pictures.
@@ -273,6 +282,10 @@ impl Screen {
     }
     pub fn on(&self) -> bool {
         self.path != Path::Off
+    }
+    /// A panel lies over it, so it is not shown, and needs no work.
+    pub fn covered(&self, r: Rect) -> bool {
+        self.cover.iter().any(|c| r.x < c.x + c.w && c.x < r.x + r.w && r.y < c.y + c.h && c.y < r.y + r.h)
     }
     fn transmit(&mut self, out: &mut impl Write, id: u32, img: &Image) -> std::io::Result<()> {
         if !self.inline && self.path == Path::Shm {
@@ -305,10 +318,15 @@ impl Screen {
     }
     /// Whether a slot already holds this content.
     pub fn showing(&self, slot: u32) -> bool {
-        self.shown.contains_key(&slot)
+        self.shown.get(&slot).is_some_and(|s| s.2.w > 0)
     }
     pub fn has(&self, slot: u32, key: &str) -> bool {
         self.shown.get(&slot).is_some_and(|(_, k, _)| k == key)
+    }
+    /// What the picture in a slot is known by.
+    #[cfg(test)]
+    pub fn known_by(&self, slot: u32) -> Option<String> {
+        self.shown.get(&slot).map(|s| s.1.clone())
     }
     /// Show `img` in a slot. Nothing is sent again if the same content is already there.
     pub fn show(&mut self, out: &mut impl Write, slot: u32, key: &str, at: Rect, z: i32, img: impl FnOnce() -> Option<Image>) -> std::io::Result<()> {
@@ -316,6 +334,9 @@ impl Screen {
             // Text only: remember the slot so callers do not ask for the picture again, make nothing, send nothing.
             self.shown.insert(slot, (0, key.into(), at));
             return Ok(());
+        }
+        if self.covered(at) {
+            return self.hide(out, slot);
         }
         let old = self.shown.get(&slot).cloned();
         if let Some((id, k, r)) = &old {
@@ -345,6 +366,9 @@ impl Screen {
             self.offs.insert(slot, off);
             return Ok(());
         }
+        if self.covered(at) {
+            return self.hide(out, slot);
+        }
         let old = self.shown.get(&slot).cloned();
         let id = match &old {
             Some((id, k, r)) if k == key => {
@@ -369,11 +393,19 @@ impl Screen {
     }
     /// Place an already sent picture at a pixel position (used for motion).
     pub fn glide(&mut self, out: &mut impl Write, slot: u32, g: Geometry, px: f64, py: f64, cols: u16, rows: u16) -> std::io::Result<()> {
-        let Some((id, key, _)) = self.shown.get(&slot).cloned() else { return Ok(()) };
+        let Some((id, key, was)) = self.shown.get(&slot).cloned() else { return Ok(()) };
         let (px, py) = (px.max(0.0) as u32, py.max(0.0) as u32);
         let (x, y) = ((px / g.cw).min(g.cols.saturating_sub(cols) as u32) as u16, (py / g.ch).min(g.rows.saturating_sub(rows) as u32) as u16);
         if !self.on() {
             self.shown.insert(slot, (id, key, Rect { x, y, w: cols, h: rows }));
+            return Ok(());
+        }
+        if self.covered(Rect { x, y, w: cols, h: rows }) {
+            // Out of sight for this part of its way. The picture stays with the terminal, so it is not sent again after it.
+            if was.w > 0 {
+                write!(out, "\x1b_Ga=d,d=i,i={id},p={slot},q=2\x1b\\")?;
+                self.shown.insert(slot, (id, key, Rect { w: 0, h: 0, ..was }));
+            }
             return Ok(());
         }
         write!(out, "\x1b[{};{}H\x1b_Ga=p,i={id},p={slot},c={cols},r={rows},X={},Y={},z=5,C=1,q=2\x1b\\", y + 1, x + 1, px % g.cw, py % g.ch)?;
@@ -543,6 +575,67 @@ mod tests {
         // Cut off before its terminator: not counted yet, and nothing after it is misread.
         assert_eq!(parse(b"\x1b_Gi=32;OK"), Answer::default());
         assert_eq!(parse(b"\x1b_Gi=32;OK\x1b"), Answer::default());
+    }
+
+    #[test]
+    fn a_panel_of_words_is_never_behind_a_picture() {
+        let mut s = Screen::new(true);
+        s.path = Path::Inband;
+        let at = |x, y, w, h| Rect { x, y, w, h };
+        let img = || Some(picture(4, 4));
+        let placed = |out: &mut Vec<u8>, slot: u32| { let t = String::from_utf8_lossy(out).contains(&format!("p={slot},")); out.clear(); t };
+        let mut out = vec![];
+        s.show(&mut out, 7, "a", at(0, 2, 40, 10), 0, img).unwrap();
+        assert!(placed(&mut out, 7));
+        // The panel opens over it: gone at the next draw, whether the picture is the same, another, pinned or moving.
+        s.cover = vec![at(2, 3, 20, 5)];
+        s.show(&mut out, 7, "a", at(0, 2, 40, 10), 0, img).unwrap();
+        assert!(!s.showing(7) && String::from_utf8_lossy(&out).contains("a=d"));
+        out.clear();
+        s.show(&mut out, 7, "b", at(0, 2, 40, 10), 0, img).unwrap();
+        s.pin(&mut out, 8, "c", at(10, 0, 1, 30), 3, 3, || picture(4, 4)).unwrap();
+        assert!(out.is_empty(), "nothing is even sent");
+        // What only touches it stays: the row under it, the column beside it.
+        s.show(&mut out, 9, "d", at(0, 8, 40, 4), 0, img).unwrap();
+        assert!(placed(&mut out, 9));
+        s.show(&mut out, 10, "e", at(22, 3, 4, 4), 0, img).unwrap();
+        assert!(placed(&mut out, 10));
+        let g = Geometry { cols: 80, rows: 30, cw: 10, ch: 20 };
+        s.glide(&mut out, 10, g, 50.0, 80.0, 4, 4).unwrap();
+        assert!(!s.showing(10), "nor one that flies over it");
+        out.clear();
+        s.cover = vec![];
+        s.show(&mut out, 7, "b", at(0, 2, 40, 10), 0, img).unwrap();
+        assert!(placed(&mut out, 7), "and it is back when the panel closes");
+    }
+
+    #[test]
+    fn a_picture_that_flies_under_a_panel_is_sent_once() {
+        let mut s = Screen::new(true);
+        s.path = Path::Inband;
+        let g = Geometry { cols: 80, rows: 30, cw: 10, ch: 20 };
+        s.cover = vec![Rect { x: 20, y: 5, w: 20, h: 10 }];
+        let (mut out, mut sent, mut seen) = (vec![], 0, String::new());
+        for x in (0..60).step_by(2) {
+            if !s.has(3, "clip") {
+                let img = || { sent += 1; Some(picture(4, 4)) };
+                s.show(&mut out, 3, "clip", Rect { x: 0, y: 0, w: 4, h: 4 }, 5, img).unwrap();
+            }
+            out.clear();
+            s.glide(&mut out, 3, g, (x * 10) as f64, 140.0, 4, 4).unwrap();
+            let (said, under) = (String::from_utf8_lossy(&out).to_string(), x > 16 && x < 40);
+            assert_eq!(s.showing(3), !under, "at column {x}");
+            assert_eq!(said.contains("a=p"), !under, "at column {x}: {said:?}");
+            assert!(!said.contains("d=I"), "the picture itself stays with the terminal: {said:?}");
+            seen.push(if under { '.' } else { '#' });
+        }
+        assert_eq!(sent, 1, "{seen}");
+        assert!(seen.contains("#.") && seen.contains(".#"), "it goes under and comes out again: {seen}");
+        // The end of the flight takes picture and all, from under the panel too.
+        s.glide(&mut out, 3, g, 250.0, 140.0, 4, 4).unwrap();
+        out.clear();
+        s.keep_only(&mut out, &[]).unwrap();
+        assert!(String::from_utf8_lossy(&out).contains("d=I") && !s.has(3, "clip"));
     }
 
     fn picture(w: u32, h: u32) -> Image {

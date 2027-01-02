@@ -81,7 +81,7 @@ pub(crate) struct Step {
 impl Event {
     /// Whether an event of this kind made a new version of the cut; the rest only mention one.
     pub fn moves_the_cut(kind: &str) -> bool {
-        !matches!(kind, "proposal_ready" | "dismissed" | "feedback_ready" | "feedback_ack" | "say" | "export" | "saved" | "job" | "library" | "lost" | "approved") && !crate::session::KINDS.contains(&kind)
+        !matches!(kind, "proposal_ready" | "dismissed" | "feedback_ready" | "feedback_ack" | "say" | "export" | "saved" | "job" | "library" | "lost" | "approved") && !crate::session::KINDS.contains(&kind) && !crate::taste::KINDS.contains(&kind)
     }
 }
 

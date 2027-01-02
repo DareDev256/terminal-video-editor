@@ -604,7 +604,7 @@ impl App {
             let on = n == self.lib_sel;
             let new = self.arrived.as_ref().is_some_and(|(x, at)| x == id && at.elapsed().as_secs_f64() < 1.6);
             let used = t.tracks.iter().any(|k| k.clips.iter().any(|c| &c.asset_id == id));
-            let style = if new { S::AccentFill } else if on { S::Select } else { S::Plain };
+            let style = if new { S::Flash } else if on { S::Select } else { S::Plain };
             let x = area.x + self.library_thumb() + 1;
             // A new arrival slides in from the right.
             let shift = if new { ((1.0 - ease(self.arrived.as_ref().unwrap().1.elapsed().as_secs_f64() / SLIDE)) * 12.0) as u16 } else { 0 };

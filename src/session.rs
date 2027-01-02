@@ -4,6 +4,7 @@
 use crate::model::{Clip, Timeline, Track};
 use crate::ops::clean;
 use crate::store::{Event, Project};
+use crate::taste;
 use anyhow::{anyhow, bail, Result};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -28,9 +29,9 @@ pub struct Move {
     pub seen: u64,
 }
 
-/// What the person does to the cut, as against stopping and starting.
+/// What the person does to the cut, or to what the agent was told of them, as against stopping and starting.
 pub fn news(e: &Event) -> bool {
-    e.actor == "human" && matches!(e.kind.as_str(), "edit" | "note" | "accepted")
+    e.actor == "human" && (matches!(e.kind.as_str(), "edit" | "note" | "accepted") || taste::news(e))
 }
 
 /// The session a log says is on.
@@ -295,10 +296,17 @@ pub fn command() -> String {
 /// Make the copy and switch the session on in it. The source, a project or footage, is only read. Without `keep` the
 /// cut begins empty and everything is in the library.
 pub fn start(source: &Path, brief: &str, keep: bool, into: Option<&Path>) -> Result<Project> {
+    start_from(source, brief, keep, into, taste::file())
+}
+
+/// The same with the file of lines about how the person cuts named, or none.
+pub(crate) fn start_from(source: &Path, brief: &str, keep: bool, into: Option<&Path>, lines: Option<PathBuf>) -> Result<Project> {
     let brief = clean(brief);
     if brief.is_empty() {
         bail!("say in one line what the cut should be");
     }
+    // Said before anything is copied when that file cannot be read.
+    lines.as_deref().map(taste::lines).transpose().map_err(|e| anyhow!("{e:#}. To start without it: --taste off"))?;
     let source = std::fs::canonicalize(source).map_err(|_| anyhow!("nothing at {}", source.display()))?;
     let from = crate::place::around(&source);
     let (mut t, source) = match &from {
@@ -353,9 +361,10 @@ pub fn start(source: &Path, brief: &str, keep: bool, into: Option<&Path>) -> Res
         }
     }
     p.log("live_on", &p.head_id()?, "human", &brief)?;
+    taste::give(&p, lines)?;
     Ok(p)
 }
 
 #[cfg(test)]
 #[path = "session_tests.rs"]
-mod tests;
+pub(crate) mod tests;

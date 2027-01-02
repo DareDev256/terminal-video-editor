@@ -253,7 +253,7 @@ fn an_overlay_that_cannot_be_seen_makes_no_cut_where_it_starts() {
 
 #[test]
 fn an_overlay_that_fills_the_frame_right_at_a_cut_shows_no_cut_to_black_but_a_hole_beside_it_does() {
-    let (mut t, _) = over("full", json!([{"frame": 0, "opacity": 0.5}, {"frame": 10, "opacity": 1.0}]));
+    let (t, _) = over("full", json!([{"frame": 0, "opacity": 0.5}, {"frame": 10, "opacity": 1.0}]));
     assert_eq!(frames(&t), (vec![14, 34, 48], vec![24]));
     // The same change in one frame is a jump, and the clip under it is seen to go.
     let (t, _) = over("jump", json!([{"frame": 0, "opacity": 0.5}, {"frame": 9, "opacity": 0.5}, {"frame": 10, "opacity": 1.0}]));
