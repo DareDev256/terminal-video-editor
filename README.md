@@ -2,6 +2,8 @@
 
 A video editing agent you can watch: your agent cuts the video in your terminal, live. You stop it, leave a note on the frame, and it fixes that first. Don't like a move? One key takes it back. What you cut by hand, it cannot touch.
 
+**[Watch the one-minute film on YouTube](https://www.youtube.com/watch?v=hi0BX5Ufaok)**
+
 https://github.com/user-attachments/assets/045c68bd-55fd-44f0-9ae9-3f9eaf98c42d
 
 *The 60-second demo, with sound: one real session, from the typed command to the finished trailer playing in the editor. Below, an earlier session as a silent loop:*
